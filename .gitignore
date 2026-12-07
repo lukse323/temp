@@ -1,0 +1,13 @@
+# build output
+src/release/
+*.obj
+*.exp
+*.lib
+*.pdb
+*.ilk
+*.dll
+
+# made by the fix at run time
+fix/*.dds
+fix/*.log
+fix/*.txt

@@ -1,0 +1,160 @@
+# Crash Bandicoot N. Sane Trilogy: Unofficial PC Patch
+
+A fix for the PC version of Crash Bandicoot N. Sane Trilogy. It lets the game run above 60 FPS while playing exactly as
+it does at 60, makes it give the same result every time you play, and fixes a set of bugs in the original game. It adds
+no content and changes no mechanics: every glitch stays.
+
+Works with the **Steam** version and the **Xbox app / PC Game Pass** version (v1.0.3.0).
+
+![N. Sanity Beach with the fix's FPS counter](images/gameplay.jpg)
+
+**[Download the latest release](../../releases/latest)**
+
+> Unofficial. Not made, supported or endorsed by Activision, Vicarious Visions or Toys for Bob.
+
+## Install
+
+1. Download `crash-nst-fix-v1.0.0.zip` from the [latest release](../../releases/latest).
+2. Open the game's folder:
+   - **Steam:** in your library, right-click the game, then *Manage* > *Browse local files*.
+   - **Xbox app:** `C:\XboxGames\Crash Bandicoot- N. Sane Trilogy\Content` (or the `XboxGames` folder on the drive
+     you installed the game to).
+3. Copy `dxgi.dll` into it, next to `CrashBandicootNSaneTrilogy.exe`.
+4. Start the game as usual.
+
+The FPS counter in the top-left corner, in the game's own font, means the fix is running. The start screen also shows
+its version (`V1.0.0`) in the bottom-left corner.
+
+![The start screen with the version and the FPS counter](images/start-screen.jpg)
+
+## Settings
+
+Everything is set in the game's own *Graphics Options*:
+
+![Graphics Options with the MAX FPS, Show FPS and FPS Counter rows](images/graphics-options.jpg)
+
+- **MAX FPS** now goes above 60 (Unlimited on first launch). Changes take effect right away and are remembered the next
+  time you play. Its choices come from `fix\maxfps_list.txt`, which the fix writes with the full list (Unlimited,
+  30 ... 720) the first time the game starts. Keep only the values you want (for example `30, 60`) or add up to 32
+  values from 30 to 2000 (0 = Unlimited). The file is read when the game starts.
+- **Show FPS:** On or Off (On by default). Off hides only the counter (the start-screen version and every fix stay on).
+- **FPS Counter:** Left or Right (Left by default), the top corner the counter sits in.
+
+A RivaTuner (RTSS) frame limit works too: the fix treats it like the game's own cap.
+
+The fix creates the `fix` folder itself the first time the game starts. It holds everything the fix uses: the pictures
+it makes from your own game files, your settings, and its log (`fix.log`: please include it with bug reports).
+
+## What it fixes
+
+### Above 60 FPS
+
+- At any frame rate above 60, uncapped included, the game runs its gameplay in exact 1/60 s steps, and every frame is
+  drawn between two states the game really computed (nothing is predicted). So the game plays exactly as it does at 60,
+  physics and glitches included, while everything on screen moves smoothly: the camera (including screen shake),
+  characters, cutscenes, broken crates, effects, water and wind, vehicles, the HUD, fog and lighting changes.
+- Plane, jet ski and other vehicle levels start the same way every time.
+- While a level loads, the game runs at 60, then goes back to your cap when gameplay starts.
+
+### Smooth animated pictures, at every frame rate
+
+- The HUD's spinning fruit and "?" crate, and the moving light patterns on the sea floor (Under Pressure, Deep
+  Trouble), are short flipbooks that jumped from picture to picture. The fix adds pictures in between, made on your PC
+  from the game's own files when the game starts (only the first time, a few seconds in the background), so they move
+  smoothly. The crate's short pause once per turn is gone too. Nothing from the game comes with the fix: the pictures
+  are made from your own game files.
+
+### 30 to 60 FPS
+
+- Every frame takes exactly the cap's own time step (1/30 s at 30, 1/60 s at 60) instead of your PC's slightly uneven
+  frame times. Each cap keeps its own physics, so strategies for lower caps work as before.
+- Loads and pauses no longer shift what happens after them.
+
+### The same result every time
+
+In the original game some outcomes change from one launch to the next, depending on where things happen to sit in
+memory, on the PC's clock or on thread timing. The fix makes the game take one outcome the original game itself gives,
+every time.
+
+- **Bad Analog:** a slide right after a spin no longer ignores the stick for about 0.2 s in some sessions.
+- **Turning:** Crash's turning updates run in the same order every launch.
+- **Move order:** Crash's moves (running, landing, sliding, turning) run in one fixed order every frame. For example, a
+  spin against a wall in Eel Deal or Air Crash pushed Crash out by different amounts on different launches.
+- **Random events:** every random number generator starts from the same seed at every level start and RESTART, so the
+  same inputs give the same random events (and, at 60 FPS and below, broken crates fall apart the same way).
+- **Physics:** the physics engine runs on one thread in a fixed order, so results no longer depend on thread timing
+  (for example a jump take-off in Dino Might).
+- **Script sounds:** scripts that wait for a sound to end (the Crash 3 hub portals, the Crash 2 Cortex fight, the
+  Crash 3 underwater fans) now count the sound on the game's clock instead of the real one, so they go on at the same
+  moment every time.
+
+### Bugs in the original game
+
+- **Future Tense:** no more freeze at the elevators (an online memory budget ran out, even offline).
+- **Time trials:** the "Enter your initials" screen after a new best online no longer leaks memory, which could crash
+  the game after many new bests.
+- **Time trials:** Crash's round shadow no longer disappears after a RESTART.
+- **Stutter with some USB devices, such as microphones:** the game no longer scans every USB input device 10 times a
+  second, only when a device is plugged in or removed.
+- **Reverb:** a RESTART, QUIT or Game Over continue during the death animation no longer loses the level's reverb.
+- **Falling wind:** no longer keeps playing after a fall (for example after spinning into the bats at the start of The
+  Lost City).
+- **Keyboard:** held keys no longer read as released for a moment.
+- **Keyboard:** holding Jump speeds up the boxes at the end of a Crash 1 level, as the controller does.
+- **Options menu:** fast mouse clicks no longer make values skip.
+- **Makin' Waves:** the rower no longer flips to a wrong pose for one frame when the boat turns around.
+- **Crash 3 pause menu:** its scanline animation keeps its speed at high frame rates and when the frame rate changes
+  while paused.
+- **Fullscreen** runs at your monitor's highest refresh rate.
+- **Frame limiter:** caps are held steadily with the fix's own timer even when a cap doesn't evenly divide your
+  monitor's refresh rate.
+- **Lower input delay:** the game queues at most 1 frame ahead instead of Windows' default of 3.
+
+### Added
+
+- An FPS counter in the game's own font, with the Show FPS and FPS Counter rows to control it.
+- The version on the start screen, so a screenshot or video shows which version was used.
+
+## Questions
+
+**Does it change gameplay?** Only where the original game gives different results from one launch to the next or
+between frame rates, and then it always takes one of the original game's own outcomes. Glitches and mechanics are
+untouched.
+
+**Can I use it for speedruns?** That's up to each leaderboard. Check its rules.
+
+**Other versions of the game?** Only the Steam version and the Xbox app version (v1.0.3.0) are supported. On any other
+version the fix turns itself off completely, with no fixes and no counter, so a counter on screen always means it is
+running properly.
+
+**RTSS, MSI Afterburner, the Steam overlay, OBS?** They all work with it.
+
+**No counter?** Look in `fix\fix.log`: it says what went wrong.
+
+## How it works
+
+`dxgi.dll` sits next to the game and passes everything on to Windows' own `dxgi.dll`. When the game starts, the fix
+checks which version is running, checks every place it changes in the game's code byte for byte, and only then makes
+its changes, in memory. No game file is modified. If a place doesn't match, that one fix stays off and the log says so.
+
+## Build it yourself
+
+The release is built from the `src` folder:
+
+1. Install Visual Studio 2026 with *Desktop development with C++* and the Windows SDK 10.0.26100. For another
+   version, change the `vcvarsall.bat` path at the top of `src\build_release.cmd`.
+2. Run `src\build_release.cmd`. The result is `src\release\dxgi.dll`.
+
+## Thanks
+
+A special thanks to [kumoshee](https://github.com/kumoshee), who found most of the problems this fix solves: it would
+have been much harder without him. Thanks also to everyone else who tested it: Austin,
+[oimobatake](https://github.com/oimobatake), Krisuchu, McCrodi, Raikzer and Miko.
+
+## License
+
+The fix is free software under the [GNU General Public License v3.0](LICENSE): you may use, change and share it, and
+anyone who shares a changed version must share its source code under the same license.
+
+It uses [MinHook](https://github.com/TsudaKageyu/minhook) (BSD 2-Clause License, Copyright (C) 2009-2017 Tsuda
+Kageyu), in `src/third_party/minhook`. Its license is in `LICENSE-MinHook.txt`.
