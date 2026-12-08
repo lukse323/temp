@@ -14,7 +14,7 @@ Works with the **Steam** version and the **Xbox app / PC Game Pass** version (v1
 
 ## Install
 
-1. Download `crash-nst-fix-v1.0.1.zip` from the [latest release](../../releases/latest).
+1. Download `crash-nst-fix-v1.0.2.zip` from the [latest release](../../releases/latest).
 2. Open the game's folder:
    - **Steam:** in your library, right-click the game, then *Manage* > *Browse local files*.
    - **Xbox app:** `C:\XboxGames\Crash Bandicoot- N. Sane Trilogy\Content` (or the `XboxGames` folder on the drive
@@ -22,8 +22,9 @@ Works with the **Steam** version and the **Xbox app / PC Game Pass** version (v1
 3. Copy `dxgi.dll` into it, next to `CrashBandicootNSaneTrilogy.exe`.
 4. Start the game as usual.
 
-The FPS counter in the top-left corner, in the game's own font, means the fix is running. The start screen also shows
-its version (`V1.0.1`) in the bottom-left corner.
+The FPS counter in the top-left corner, in the game's own font, means the fix is running. It cannot be turned off, and
+it turns red while **Uncapped Physics** is in effect. The start screen also shows its version (`V1.0.2`) in the
+bottom-left corner.
 
 ![The start screen with the version and the FPS counter](images/start-screen.jpg)
 
@@ -31,13 +32,14 @@ its version (`V1.0.1`) in the bottom-left corner.
 
 Everything is set in the game's own *Graphics Options*:
 
-![Graphics Options with the MAX FPS, Show FPS and FPS Counter rows](images/graphics-options.jpg)
+![Graphics Options with the MAX FPS, Uncapped Physics and FPS Counter rows](images/graphics-options.jpg)
 
 - **MAX FPS** now goes above 60 (Unlimited on first launch). Changes take effect right away and are remembered the next
   time you play. Its choices come from `fix\maxfps_list.txt`, which the fix writes with the full list (Unlimited,
   30 ... 720) the first time the game starts. Keep only the values you want (for example `30, 60`) or add up to 32
   values from 30 to 2000 (0 = Unlimited). The file is read when the game starts.
-- **Show FPS:** On or Off (On by default). Off hides only the counter (the start-screen version and every fix stay on).
+- **Uncapped Physics:** Off or On (Off by default). When On, above 60 FPS the physics follow the frame rate, as in the
+  unmodified game, and the FPS counter turns red while it is in effect. Caps of 60 and below are not affected.
 - **FPS Counter:** Left or Right (Left by default), the top corner the counter sits in.
 
 A RivaTuner (RTSS) frame limit works too: the fix treats it like the game's own cap.
@@ -112,7 +114,8 @@ every time.
 
 ### Added
 
-- An FPS counter in the game's own font, with the Show FPS and FPS Counter rows to control it.
+- An FPS counter in the game's own font (always shown; turns red while Uncapped Physics is in effect), with the FPS
+  Counter row to put it on the left or right.
 - The version on the start screen, so a screenshot or video shows which version was used.
 
 ## Questions

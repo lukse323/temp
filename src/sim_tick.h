@@ -11,8 +11,9 @@
 //     movies) and runs the five CRender draw stages using interpolated camera, model, bone, debris, bolt,
 //     physics-particle, and visual-data state computed for the frame's timestamp, restoring simulation state
 //     before the next tick so gameplay logic never observes interpolated values.
-// While paused, loading, in the front end (StartScreen), or under an engine-imposed fixed step, exe+0x169b90
-// runs directly; at 20..60 FPS caps, even-timing supplies exact 1/cap integer-unit steps via clock+0x38.
+// While paused, loading, in the front end (StartScreen), under an engine-imposed fixed step, or with Uncapped
+// Physics active above 60 FPS (g_uncappedPhysics = 1), exe+0x169b90 runs directly; at 20..60 FPS caps, even-timing
+// supplies exact 1/cap integer-unit steps via clock+0x38.
 //
 // Bitmask layout (mask = kNoFileMask, mask2 = kNoFileMask2; always interpolating one step behind):
 //   mask:
@@ -390,6 +391,7 @@ static void Emitters(void* context, bool second) {
     realEmitters(context, second);
 }
 static UINT32 tickNumber = 1;
+static bool uncappedRan = false;         // gameplay ran on the native path with Uncapped Physics since the last tick
 
 static UINT32 EffectInstance(BYTE* instance, BYTE* context) {
     return EffectInstanceAs(instance, context);
@@ -2241,6 +2243,7 @@ static bool Frame(void* client) {
             capFromRtss = true;
         }
     }
+    InterlockedExchange(&g_rtssAppliedCap, capFromRtss ? cap : 0);
     static bool front = false;
     static char toldPath[96] = { 1, 0 };
     bool frontNow = FrontEnd();
@@ -2271,8 +2274,8 @@ static bool Frame(void* client) {
     // Run the first gameplay frame after a load through the fixed-step loading branch even above 60 FPS so the
     // initial update sequence matches the 60 FPS cap path identically.
     bool loadAsOwn = loadPending && (mask2 & 4194304) && SoundFreeze::mapStarts == loadSeenStarts;
-    if (!on || !clock || !render || (cap > 0 && cap <= 60) || clock[0x2c] != 0 || *(float*)(clock + 0x38) != 0.0f || front ||
-        loadAsOwn) {
+    if (!on || !clock || !render || (cap > 0 && cap <= 60) || UncappedPhysicsActive(cap) || clock[0x2c] != 0 ||
+        *(float*)(clock + 0x38) != 0.0f || front || loadAsOwn) {
         if (gated) {
             RestoreCameras();
             RestoreVisual();
@@ -2284,6 +2287,7 @@ static bool Frame(void* client) {
         }
         gated = false;
         natives++;
+        if (clock && clock[0x2c] == 0 && UncappedPhysicsActive(cap)) uncappedRan = true;   // (see the tick's start)
         stageNowKnown = false;                              // native frames use the game's own dt (ModelDtAt)
         if (modelDtUse) *modelDtUse = 0;
         // Update paused game dt (mask 2097152): while paused (clock+0x2c != 0), CClock leaves clock+0x28 frozen at
@@ -2451,6 +2455,9 @@ static bool Frame(void* client) {
     RestorePoses();
     RestoreWaves();
     RestoreOwnBolts();
+    // After Uncapped Physics ran the game on the native path, every state kept from the last tick is from before
+    // that stretch: skip a number so nothing blends from it (pauses, loads and caps of 60 or below are untouched).
+    if (uncappedRan) { tickNumber += 2; uncappedRan = false; }
     tickNumber++;
     double moment = TickMoment(now);
     tickEntry = (double)now;

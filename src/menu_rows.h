@@ -1,4 +1,4 @@
-// ---------------- Graphics Options menu: Show FPS, FPS Counter ----------------
+// ---------------- Graphics Options menu: Uncapped Physics, FPS Counter ----------------
 // Adds two rows right after Max FPS in ui/GraphicsOptionsMenu.igz by hooking the screen's native igGuiList
 // populator (exe+81d170) and converter (exe+80a0f0), plus one small supporting detour:
 //   - exe+80bb00 (GetOptionDetails): description text for keys 102..103.
@@ -6,8 +6,9 @@
 // PresentPacing.
 // Every detour, vtable slot (31 slots, +0x00..+0xf0), and helper prologue is byte-checked all-or-nothing before
 // enabling; any mismatch leaves the stock menu intact.
-// FPS Counter (key 102) offers Left / Right, both at the top; Show FPS (key 103, On / Off) hides only the counter
-// (g_showFps, dxgi_proxy.cpp). The MAX FPS list itself comes from maxfps_list.txt (dxgi_proxy.cpp).
+// FPS Counter (key 102) offers Left / Right, both at the top; Uncapped Physics (key 103, Off / On) lets the physics
+// follow the frame rate above 60 FPS (for the uncapped category, turning the counter red for moderators;
+// g_uncappedPhysics, dxgi_proxy.cpp). The MAX FPS list itself comes from maxfps_list.txt (dxgi_proxy.cpp).
 // Xbox build: the same menu and the same fields (item +0x88 / +0x90, the option's +0x60 / +0x90 / +0xa8 / +0xb0, the
 // base option's +0xd0); the engine vtable slots from 0xa0 on are 0x18 further (Exe::Slot), so the option's vtable has
 // 34 slots there (stepRight +0xf0, stepLeft +0xf8, refreshDisplay +0x100). The populator is 0x7f3d10. Its compiler
@@ -17,7 +18,7 @@
 namespace MenuRows {
 
 static const int kKeyFpsCounter = 102;
-static const int kKeyShowFps = 103;
+static const int kKeyPhysics = 103;
 static const int kVtableSlotsMax = 34;                  // (Steam 31: +0x00..+0xf0; Xbox 34: +0x00..+0x108)
 static int kVtableSlots = 31;                           // (+0xf8 / Xbox +0x110 is the next class's vtable)
 
@@ -124,8 +125,8 @@ static void __fastcall CustomRefreshDisplay(BYTE* beh) {
         if (corner < 0 || corner > 1) corner = 0;
         g_displayedCorner = corner;
         strcpy_s(buf, kCornerDisplay[corner]);
-    } else if (key == kKeyShowFps) {
-        strcpy_s(buf, InterlockedCompareExchange(&g_showFps, 0, 0) ? "On" : "Off");
+    } else if (key == kKeyPhysics) {
+        strcpy_s(buf, InterlockedCompareExchange(&g_uncappedPhysics, 0, 0) ? "On" : "Off");
     } else {
         return;
     }
@@ -143,8 +144,8 @@ static BYTE ApplyStep(BYTE* beh, int dir) {
         CustomRefreshDisplay(beh);
         return 1;
     }
-    if (key == kKeyShowFps) {                           // either arrow switches On <-> Off
-        SetShowFps(InterlockedCompareExchange(&g_showFps, 0, 0) ? 0 : 1, "menu");
+    if (key == kKeyPhysics) {                           // either arrow switches Off <-> On
+        SetUncappedPhysics(InterlockedCompareExchange(&g_uncappedPhysics, 0, 0) ? 0 : 1, "menu");
         CustomRefreshDisplay(beh);
         return 1;
     }
@@ -175,7 +176,7 @@ static void InsertCustomListItems(BYTE* populator, BYTE* itemList) {
     struct RowSpec { int key; const char* label; };
     static const int kRowCount = 2;
     static const RowSpec kRows[kRowCount] = {
-        { kKeyShowFps,     "Show FPS" },
+        { kKeyPhysics,     "Uncapped Physics" },
         { kKeyFpsCounter,  "FPS Counter" },
     };
     for (int i = 0; i < kRowCount; i++) {
@@ -209,7 +210,7 @@ static void InsertCustomListItems(BYTE* populator, BYTE* itemList) {
     }
     static LONG logged = 0;
     if (InterlockedIncrement(&logged) <= 5)
-        Log("menu rows: inserted Show FPS, FPS Counter (%d rows total)", (int)total);
+        Log("menu rows: inserted Uncapped Physics, FPS Counter (%d rows total)", (int)total);
 }
 
 // Called every frame on the GUI thread while GraphicsOptionsMenu is open (from HookedPopulator).
@@ -270,7 +271,7 @@ static void __fastcall HookedConverter(BYTE* converter, BYTE* item, BYTE* placea
         return;
     }
     int key = *(INT32*)(item + 0x88);
-    if (key != kKeyFpsCounter && key != kKeyShowFps) {
+    if (key != kKeyFpsCounter && key != kKeyPhysics) {
         origConverter(converter, item, placeable);
         return;
     }
@@ -284,8 +285,8 @@ static void* __fastcall HookedGetDetails(BYTE* menu, void* outIgStr, int key, in
             fnStrFromCStr(outIgStr, "Sets which top corner of the screen displays the FPS counter, left or right.");
             return outIgStr;
         }
-        if (key == kKeyShowFps) {
-            fnStrFromCStr(outIgStr, "Shows or hides the FPS counter. Speedrun leaderboards require the FPS counter to be visible.");
+        if (key == kKeyPhysics) {
+            fnStrFromCStr(outIgStr, "On: above 60 FPS the physics follow the frame rate, as in the unmodified game, and the FPS counter turns red.");
             return outIgStr;
         }
     }
@@ -408,7 +409,7 @@ static void Install() {
     }
 
     active = true;
-    Log("menu rows: on (Show FPS, FPS Counter added to Graphics Options)");
+    Log("menu rows: on (Uncapped Physics, FPS Counter added to Graphics Options)");
 }
 
 }  // namespace MenuRows

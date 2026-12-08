@@ -81,7 +81,7 @@ static void Log(const char* fmt, ...) {
 
 // ---------------- fix folder and built-in feature configuration ----------------
 // All runtime files (log fix.log, remembered MAX FPS in maxfps_last.txt, the MAX FPS choices in maxfps_list.txt,
-// counter side in fpspos.txt, Show FPS in showfps.txt, and generated DDS caches) live in
+// counter side in fpspos.txt, Uncapped Physics in physics.txt, and generated DDS caches) live in
 // FIX_FOLDER beside dxgi.dll.
 // Feature switches (*.on) are answered directly from kReleaseOn[] without checking disk, and simulation
 // interpolation masks are fixed constants below (every rendered frame interpolates between two computed
@@ -103,7 +103,7 @@ static const char* const kReleaseOn[] = { "simtick60.on", "keyboardfix.on", "sou
                                           "dropshadow.on",    // Crash's round drop shadow kept after a time-trial restart
                                           "tallyjump.on",     // keyboard Jump speeds up the Crash 1 level-end crate drop
                                           "fallsoundfix.on",  // a looping sound restarted at its own stop ends with the stop (falling wind)
-                                          "menurows.on" };    // Show FPS and FPS Counter rows in Graphics Options
+                                          "menurows.on" };    // Uncapped Physics and FPS Counter rows in Graphics Options
 // Built-in simulation interpolation bitmasks (see sim_tick.h):
 //   kNoFileMask:  interpolated entities, bones, effects, particles, attachments, camera, and audio/timing fixes.
 //   kNoFileMask2: includes HUD fruit/crate sheets (bits 1, 3), vehicle/water/ground bolts (bit 11),
@@ -228,7 +228,8 @@ static ID3D11SamplerState* g_hudSampler = nullptr;
 static ID3D11BlendState* g_hudBlend = nullptr;
 static ID3D11RasterizerState* g_hudRaster = nullptr;
 static ID3D11DepthStencilState* g_hudDepth = nullptr;
-static ID3D11ShaderResourceView* g_fontView = nullptr;   // game-font atlas for the FPS counter (premultiplied RGBA)
+static ID3D11ShaderResourceView* g_fontView = nullptr;      // game-font atlas for the FPS counter (premultiplied RGBA, cream)
+static ID3D11ShaderResourceView* g_fontViewRed = nullptr;   // same atlas tinted red, used while uncapped physics is active
 static int g_fontW = 0, g_fontH = 0;                     // atlas dimensions
 static bool g_hudReady = false;
 static const int kHudMaxQuads = 64;
@@ -436,25 +437,42 @@ static void LogMenuState();
 // 1 (uncapped); explicit uncapped (0) clears it.
 namespace SimTick { static bool LoadHold60(); }   // (a load above 60 runs at 60 FPS: PresentPacing, sim_tick.h)
 
-// FPS counter side and visibility. The Graphics Options rows FPS Counter (Left / Right, always at the top) and
-// Show FPS (On / Off, On by default) (menu_rows.h) change g_hudCorner / g_showFps in memory.
-// FIX_FOLDER\fpspos.txt ("top-left" or "top-right"; anything else = top-left) and FIX_FOLDER\showfps.txt ("on" or
-// "off"; anything but "off" = on) are read once at start (LoadHudSettings) and written when a value changes, from
-// PresentPacing (SaveHudSettings), never from the input or GUI threads. Show FPS Off hides only the counter.
+// FPS counter side and Uncapped Physics switch. The counter is always shown (in the game's own font) so a video
+// always proves the fix is running. The Graphics Options rows Uncapped Physics (Off / On, Off by default) and
+// FPS Counter (Left / Right, always at the top) (menu_rows.h) change g_uncappedPhysics / g_hudCorner in memory.
+// Uncapped Physics is a switch for the uncapped speedrun category: when On and the effective cap (in-game or active
+// RTSS) is above 60 (or 0 = uncapped), the physics follow the frame rate as in the unmodified game instead of running
+// at 60 Hz, and the counter turns red so moderators can see it at once. Caps of 60 and below are unaffected.
+// FIX_FOLDER\fpspos.txt ("top-left" or "top-right"; anything else = top-left) and FIX_FOLDER\physics.txt ("uncapped"
+// or "capped"; only exact "uncapped" with optional trailing whitespace = On) are read once at start (LoadHudSettings)
+// and written when a value changes, from PresentPacing (SaveHudSettings), never from the input or GUI threads.
 // The counter scales with the picture's height.
 enum { kHudRight = 1 };
 static volatile LONG g_hudCorner = 0;                   // 0 = top left, kHudRight = top right
 static LONG g_savedHudCorner = 0;                       // last side on disk (fpspos.txt)
 static const char* const kHudCornerNames[2] = { "top-left", "top-right" };
-static volatile LONG g_showFps = 1;                     // Show FPS: 1 On, 0 Off
-static LONG g_savedShowFps = 1;                         // last value on disk (showfps.txt)
+static volatile LONG g_uncappedPhysics = 0;             // Uncapped Physics: 0 Off (60 Hz above 60 FPS), 1 On (native above 60 FPS)
+static LONG g_savedUncappedPhysics = 0;                 // last value on disk (physics.txt)
+static volatile LONG g_rtssAppliedCap = 0;              // active RTSS cap adopted by SimTick::Frame (0 = none)
+
+// True while the physics follow the frame rate above 60 FPS (switch On and effective cap not in 1..60).
+// Used by both SimTick::Frame (passing its resolved cap) and DrawHud so the physics path and the red counter never disagree.
+static bool UncappedPhysicsActive(LONG cap = -1) {
+    if (InterlockedCompareExchange(&g_uncappedPhysics, 0, 0) == 0) return false;
+    if (cap < 0) {
+        cap = InterlockedCompareExchange(&g_effectiveFpsCap, 0, 0);
+        LONG rtss = InterlockedCompareExchange(&g_rtssAppliedCap, 0, 0);
+        if (rtss > 0 && (cap <= 0 || rtss < cap)) cap = rtss;
+    }
+    return !(cap > 0 && cap <= 60);
+}
 
 // The fix's version on the start screen, so a screenshot or video of it shows which version is running. DrawHud writes
 // it in the counter's font in the bottom-left corner, as far from the left and bottom edges as the counter's ink is
 // from the left and top, only while the start screen's levels are loaded (the title, the game choice and its menus:
 // sim_tick.h's FrontEnd() sets g_frontEndNow every frame). Never in a level. The font has the digits, the space and
 // A B D E F M O P S T V . for it (hud_font_load.h). The log has the version at start too.
-#define FIX_VERSION "1.0.1"
+#define FIX_VERSION "1.0.2"
 static const char kVersionLine[] = "V" FIX_VERSION;
 static volatile LONG g_frontEndNow = 0;                 // 1 while the start screen's levels are loaded (sim_tick.h)
 
@@ -473,10 +491,10 @@ static void SetHudCorner(LONG corner, const char* from) {
     if (was != corner) Log("fps counter: %s (%s)", kHudCornerNames[corner], from);
 }
 
-static void SetShowFps(LONG on, const char* from) {
+static void SetUncappedPhysics(LONG on, const char* from) {
     on = on ? 1 : 0;
-    LONG was = InterlockedExchange(&g_showFps, on);
-    if (was != on) Log("fps counter: %s (Show FPS, %s)", on ? "shown" : "hidden", from);
+    LONG was = InterlockedExchange(&g_uncappedPhysics, on);
+    if (was != on) Log("physics: %s (%s)", on ? "uncapped above 60 FPS" : "60 Hz above 60 FPS", from);
 }
 
 static void LoadHudSettings() {
@@ -494,16 +512,20 @@ static void LoadHudSettings() {
     g_savedHudCorner = corner;
     if (corner != 0) Log("fps counter: %s (fpspos.txt)", kHudCornerNames[corner]);
 
-    LONG show = 1;                                      // (no file, or anything but "off": On)
+    LONG uncapped = 0;                                  // (only exact "uncapped" + optional trailing whitespace = On)
     f = nullptr;
-    if (HudFilePath("showfps.txt", path, sizeof(path)) && (f = FixOpen(path, L"r")) != nullptr) {
-        char word[32] = { 0 };
-        if (fscanf_s(f, "%31s", word, (unsigned)sizeof(word)) == 1 && _stricmp(word, "off") == 0) show = 0;
+    if (HudFilePath("physics.txt", path, sizeof(path)) && (f = FixOpen(path, L"r")) != nullptr) {
+        char buf[64] = { 0 };
+        size_t n = fread(buf, 1, sizeof(buf), f);
         fclose(f);
+        if (n < sizeof(buf)) {
+            while (n > 0 && (buf[n - 1] == ' ' || buf[n - 1] == '\t' || buf[n - 1] == '\r' || buf[n - 1] == '\n')) n--;
+            if (n == 8 && memcmp(buf, "uncapped", 8) == 0) uncapped = 1;
+        }
     }
-    InterlockedExchange(&g_showFps, show);
-    g_savedShowFps = show;
-    if (!show) Log("fps counter: hidden (Show FPS, showfps.txt)");
+    InterlockedExchange(&g_uncappedPhysics, uncapped);
+    g_savedUncappedPhysics = uncapped;
+    if (uncapped) Log("physics: uncapped above 60 FPS (physics.txt)");
 }
 
 static void SaveHudSettings() {
@@ -520,15 +542,15 @@ static void SaveHudSettings() {
             Log("fps counter: fpspos.txt can't be written");
         }
     }
-    LONG show = InterlockedCompareExchange(&g_showFps, 0, 0);
-    if ((show == 0 || show == 1) && show != g_savedShowFps) {
-        g_savedShowFps = show;
-        FILE* f = HudFilePath("showfps.txt", path, sizeof(path)) ? FixOpen(path, L"w") : nullptr;
+    LONG uncapped = InterlockedCompareExchange(&g_uncappedPhysics, 0, 0);
+    if ((uncapped == 0 || uncapped == 1) && uncapped != g_savedUncappedPhysics) {
+        g_savedUncappedPhysics = uncapped;
+        FILE* f = HudFilePath("physics.txt", path, sizeof(path)) ? FixOpen(path, L"w") : nullptr;
         if (f) {
-            fprintf(f, "%s\n", show ? "on" : "off");
+            fprintf(f, "%s\n", uncapped ? "uncapped" : "capped");
             fclose(f);
         } else {
-            Log("fps counter: showfps.txt can't be written");
+            Log("physics: physics.txt can't be written");
         }
     }
 }
@@ -917,6 +939,7 @@ static void ReleaseHud() {
     }
     g_targetCount = 0;
     SafeRelease(g_fontView);
+    SafeRelease(g_fontViewRed);
     g_fontBuiltScale = 0.0f;
     SafeRelease(g_hudDepth);
     SafeRelease(g_hudRaster);
@@ -1100,11 +1123,11 @@ static bool InitHud(IDXGISwapChain* sc) {
     return true;
 }
 
-// FPS counter font atlas: g_hudFontLA holds the 22 GeekSpeak_Outline4K glyphs (106 px tall, white with black outline)
+// FPS counter font atlases: g_hudFontLA holds the 22 GeekSpeak_Outline4K glyphs (106 px tall, white with black outline)
 // extracted at runtime from archives\4ktextures_essentialui.pak via hud_font_load.h. BuildHudFont area-downsamples
-// them once per target scale (0.44 * backbufferHeight / 1440), tints them to match the
-// menu's cream text color with a subtle drop shadow, and uploads a premultiplied RGBA8 atlas. DrawHud draws
-// pixel-aligned 1:1 quads using the font's advance, kerning, and kerning pairs.
+// them once per target scale (0.44 * backbufferHeight / 1440), tints them with a subtle drop shadow into two
+// premultiplied RGBA8 atlases (cream for normal mode and the start-screen version line, red while uncapped physics is
+// active), and uploads both. DrawHud draws pixel-aligned 1:1 quads using the font's advance, kerning, and kerning pairs.
 static const float kHudFontScale = 0.44f;
 struct HudGlyphPlace { int x, w, h; };
 static HudGlyphPlace g_glyphPlace[HUD_GLYPH_COUNT];
@@ -1134,6 +1157,7 @@ static void HudInkColumns(int i, int* left, int* right) {
 
 static void BuildHudFont(float scale) {
     SafeRelease(g_fontView);
+    SafeRelease(g_fontViewRed);
     g_fontBuiltScale = scale;                                   // (a failure is not tried again every picture)
     static bool loaded = false;
     if (!loaded) {                                              // the characters themselves, once (hud_font_load.h)
@@ -1163,6 +1187,7 @@ static void BuildHudFont(float scale) {
     BYTE* pixels = (BYTE*)calloc((size_t)total * h, 4);
     if (!cover || !pixels) { free(cover); free(pixels); return; }
     const float cream[3] = { 110.0f, 218.0f, 252.0f };          // B, G, R
+    const float red[3]   = { 50.0f,  50.0f,  235.0f };          // B, G, R (uncapped physics active)
     for (int i = 0; i < HUD_GLYPH_COUNT; i++) {
         const HudGlyphInfo& g = HUD_GLYPHS[i];
         const HudGlyphPlace& p = g_glyphPlace[i];
@@ -1185,44 +1210,55 @@ static void BuildHudFont(float scale) {
                 c[1] = fill / area;
             }
         }
-        for (int ty = 0; ty < h; ty++) {
-            for (int tx = 0; tx < p.w; tx++) {
-                const float* c = cover + ((size_t)ty * total + p.x + tx) * 2;
-                float under = 0.0f;
-                if (ty >= shadow && tx >= shadow)
-                    under = cover[((size_t)(ty - shadow) * total + p.x + tx - shadow) * 2] * (60.0f / 255.0f);
-                BYTE* out = pixels + ((size_t)ty * total + p.x + tx) * 4;
-                for (int k = 0; k < 3; k++) out[k] = (BYTE)fminf(255.0f, c[1] * cream[k] + 0.5f);
-                out[3] = (BYTE)fminf(255.0f, (c[0] + under * (1.0f - c[0])) * 255.0f + 0.5f);
+    }
+    auto uploadAtlas = [&](const float tint[3], ID3D11ShaderResourceView** outView) -> HRESULT {
+        memset(pixels, 0, (size_t)total * h * 4);
+        for (int g = 0; g < HUD_GLYPH_COUNT; g++) {
+            const HudGlyphPlace& p = g_glyphPlace[g];
+            for (int ty = 0; ty < h; ty++) {
+                for (int tx = 0; tx < p.w; tx++) {
+                    const float* c = cover + ((size_t)ty * total + p.x + tx) * 2;
+                    float under = 0.0f;
+                    if (ty >= shadow && tx >= shadow)
+                        under = cover[((size_t)(ty - shadow) * total + p.x + tx - shadow) * 2] * (60.0f / 255.0f);
+                    BYTE* out = pixels + ((size_t)ty * total + p.x + tx) * 4;
+                    for (int k = 0; k < 3; k++) out[k] = (BYTE)fminf(255.0f, c[1] * tint[k] + 0.5f);
+                    out[3] = (BYTE)fminf(255.0f, (c[0] + under * (1.0f - c[0])) * 255.0f + 0.5f);
+                }
             }
         }
-    }
-    for (int ty = 0; ty < 2 && ty < h; ty++)
-        for (int tx = 0; tx < 2; tx++) memset(pixels + ((size_t)ty * total + whiteX + tx) * 4, 255, 4);
-    for (size_t i = 0; i < (size_t)total * h; i++) {            // (B, G, R, A as made above -> the texture's R, G, B, A)
-        BYTE t = pixels[i * 4];
-        pixels[i * 4] = pixels[i * 4 + 2];
-        pixels[i * 4 + 2] = t;
-    }
-    D3D11_TEXTURE2D_DESC td = {};
-    td.Width = (UINT)total;
-    td.Height = (UINT)h;
-    td.MipLevels = 1;
-    td.ArraySize = 1;
-    td.Format = DXGI_FORMAT_R8G8B8A8_UNORM;                     // (premultiplied: blended ONE / INV_SRC_ALPHA)
-    td.SampleDesc.Count = 1;
-    td.Usage = D3D11_USAGE_IMMUTABLE;
-    td.BindFlags = D3D11_BIND_SHADER_RESOURCE;
-    D3D11_SUBRESOURCE_DATA init = { pixels, (UINT)total * 4, 0 };
-    ID3D11Texture2D* tex = nullptr;
-    HRESULT hr = g_hudDev->CreateTexture2D(&td, &init, &tex);
-    if (SUCCEEDED(hr)) hr = g_hudDev->CreateShaderResourceView(tex, nullptr, &g_fontView);
-    SafeRelease(tex);
-    if (FAILED(hr)) { Log("BuildHudFont: the atlas texture failed 0x%08x", hr); SafeRelease(g_fontView); }
+        for (int ty = 0; ty < 2 && ty < h; ty++)
+            for (int tx = 0; tx < 2; tx++) memset(pixels + ((size_t)ty * total + whiteX + tx) * 4, 255, 4);
+        for (size_t idx = 0; idx < (size_t)total * h; idx++) {  // (B, G, R, A as made above -> the texture's R, G, B, A)
+            BYTE t = pixels[idx * 4];
+            pixels[idx * 4] = pixels[idx * 4 + 2];
+            pixels[idx * 4 + 2] = t;
+        }
+        D3D11_TEXTURE2D_DESC td = {};
+        td.Width = (UINT)total;
+        td.Height = (UINT)h;
+        td.MipLevels = 1;
+        td.ArraySize = 1;
+        td.Format = DXGI_FORMAT_R8G8B8A8_UNORM;                 // (premultiplied: blended ONE / INV_SRC_ALPHA)
+        td.SampleDesc.Count = 1;
+        td.Usage = D3D11_USAGE_IMMUTABLE;
+        td.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+        D3D11_SUBRESOURCE_DATA init = { pixels, (UINT)total * 4, 0 };
+        ID3D11Texture2D* tex = nullptr;
+        HRESULT hr = g_hudDev->CreateTexture2D(&td, &init, &tex);
+        if (SUCCEEDED(hr)) hr = g_hudDev->CreateShaderResourceView(tex, nullptr, outView);
+        SafeRelease(tex);
+        if (FAILED(hr)) SafeRelease(*outView);
+        return hr;
+    };
+    HRESULT hr = uploadAtlas(cream, &g_fontView);
+    if (FAILED(hr)) { Log("BuildHudFont: the atlas texture failed 0x%08x", hr); }
     else {
         g_fontW = total;
         g_fontH = h;
         Log("fps counter font: scale %.3f, %d x %d", scale, total, h);
+        HRESULT hrRed = uploadAtlas(red, &g_fontViewRed);
+        if (FAILED(hrRed)) Log("BuildHudFont: the red atlas texture failed 0x%08x (counter stays cream)", hrRed);
     }
     free(cover);
     free(pixels);
@@ -1244,10 +1280,8 @@ static void DrawHud(IDXGISwapChain* sc) {
         if (!InitHud(sc)) return;
     }
     if (!g_hudReady) return;
-    // Show FPS Off: no counter, all else runs. The version line shows on the start screen either way.
-    const bool showFps = InterlockedCompareExchange(&g_showFps, 0, 0) != 0;
+    // The counter is always drawn (red while uncapped physics is active, cream otherwise); the version line is cream on the start screen.
     const bool showVersion = InterlockedCompareExchange(&g_frontEndNow, 0, 0) != 0;
-    if (!showFps && !showVersion) return;
 
     // the CURRENT back buffer's view (flip model rotates buffers)
     ID3D11Texture2D* back = nullptr;
@@ -1318,7 +1352,8 @@ static void DrawHud(IDXGISwapChain* sc) {
         }
     };
     const float top = floorf((8.0f / kHudFontScale - 13.0f) * scale + 0.5f);   // (the ink's top row 13 at 8 x k)
-    if (showFps) drawLine(text, top, false);
+    drawLine(text, top, false);
+    const int fpsQuads = quads;
     // the version: its ink's bottom (row 87, the digits' and the dot's foot) as far above the bottom edge as the
     // counter's ink is below the top
     if (showVersion) drawLine(kVersionLine, floorf(H - 8.0f * k - 88.0f * scale + 0.5f), true);
@@ -1341,7 +1376,6 @@ static void DrawHud(IDXGISwapChain* sc) {
     g_hudCtx->IASetVertexBuffers(0, 1, &g_hudVB, &stride, &offset);
     g_hudCtx->VSSetShader(g_hudVS, nullptr, 0);
     g_hudCtx->PSSetShader(g_hudPS, nullptr, 0);
-    g_hudCtx->PSSetShaderResources(0, 1, &g_fontView);
     g_hudCtx->PSSetSamplers(0, 1, &g_hudSampler);
     const D3D11_VIEWPORT vp = { 0.0f, 0.0f, W, H, 0.0f, 1.0f };
     g_hudCtx->RSSetViewports(1, &vp);
@@ -1349,7 +1383,18 @@ static void DrawHud(IDXGISwapChain* sc) {
     g_hudCtx->OMSetBlendState(g_hudBlend, nullptr, 0xffffffff);
     g_hudCtx->OMSetDepthStencilState(g_hudDepth, 0);
     g_hudCtx->OMSetRenderTargets(1, &target, nullptr);
-    g_hudCtx->Draw((UINT)quads * 6, 0);
+    ID3D11ShaderResourceView* counterView = (UncappedPhysicsActive() && g_fontViewRed) ? g_fontViewRed : g_fontView;
+    if (counterView == g_fontView || quads == fpsQuads) {
+        g_hudCtx->PSSetShaderResources(0, 1, &counterView);
+        g_hudCtx->Draw((UINT)quads * 6, 0);
+    } else {
+        if (fpsQuads > 0) {
+            g_hudCtx->PSSetShaderResources(0, 1, &counterView);
+            g_hudCtx->Draw((UINT)fpsQuads * 6, 0);
+        }
+        g_hudCtx->PSSetShaderResources(0, 1, &g_fontView);
+        g_hudCtx->Draw((UINT)(quads - fpsQuads) * 6, (UINT)fpsQuads * 6);
+    }
     saved.Restore(g_hudCtx);
 }
 
@@ -2060,7 +2105,7 @@ static void InstallMenuValueSpy() {
 #include "tally_jump_fix.h"      // keyboard Jump speeds up the Crash 1 level-end crate drop
 #include "fall_sound_fix.h"      // a looping sound restarted at its own stop ends with the stop (falling wind)
 #include "sim_tick.h"
-#include "menu_rows.h"           // Show FPS and FPS Counter rows in Graphics Options
+#include "menu_rows.h"           // Uncapped Physics and FPS Counter rows in Graphics Options
 
 // ---------------- deferred hook installation (after Steam DRM decryption) ----------------
 // Steam's wrapper decrypts the executable's .text section at entry (after DllMain returns).
