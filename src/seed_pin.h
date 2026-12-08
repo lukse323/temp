@@ -55,8 +55,8 @@ static UINT32 PutFresh(BYTE* state) {                   // (the AI constructors'
     return old;
 }
 
-static UINT64 __fastcall Day(void* when) {              // (exe+e191b0: a date -> seconds; C's read -> day 1)
-    if ((UINT_PTR)_ReturnAddress() == dayRet) {
+static UINT64 __fastcall Day(void* when) {              // (exe+e191b0: a date -> seconds; getIsFeatured_VSC's read -> day 1)
+    if (on && (UINT_PTR)_ReturnAddress() == dayRet) {      // (on: every hook in place, see Install)
         if (InterlockedIncrement(&dayHits) <= 5) Log("seed pin: the featured-zone node ran: its day seed set to 1 (not the date)");
         return 86400;
     }
@@ -65,7 +65,7 @@ static UINT64 __fastcall Day(void* when) {              // (exe+e191b0: a date -
 
 
 static UINT64 __fastcall Elapsed() {                    // (exe+136580: the list-random node's one seed read -> 1)
-    if ((UINT_PTR)_ReturnAddress() == listRet) {
+    if (on && (UINT_PTR)_ReturnAddress() == listRet) {
         if (InterlockedIncrement(&listSeeds) <= 5) Log("seed pin: the list-random node's generator seeded with 1 (not the clock)");
         return 1;
     }
@@ -74,13 +74,13 @@ static UINT64 __fastcall Elapsed() {                    // (exe+136580: the list
 
 static UINT64 __fastcall Counter() {                    // (exe+e544b0: QPC; the shuffle helper's read -> the map's count)
     UINT_PTR ret = (UINT_PTR)_ReturnAddress();
-    if (ret == shuffleRet) {
+    if (on && ret == shuffleRet) {
         UINT64 n = (UINT64)(UINT32)InterlockedIncrement(&shuffles);
         return *(UINT64*)Exe::At(base, 0x1ad12a8) + (n << (BYTE)*(UINT64*)Exe::At(base, 0x1ad1318));
     }
     // Xbox build: igVscAccessListRandomNode (0xc8e540) inlines 0x136580 and calls QPC (0xe47440) directly at 0xc8e872;
     // return a QPC value whose (((qpc - boot) >> shift) << 13) / freq == 1.
-    if (Exe::xbox && ret == listRet) {
+    if (on && Exe::xbox && ret == listRet) {
         if (InterlockedIncrement(&listSeeds) <= 5) Log("seed pin: the list-random node's generator seeded with 1 (not the clock)");
         UINT64 freq = *(UINT64*)Exe::At(base, 0x1ad12d8);
         UINT64 ticks = freq >= 8192 ? ((freq + 8191) >> 13) : 1;
@@ -282,7 +282,7 @@ static void Install() {
     }
     on = true;
     Log("seed pin: on (the game's random generators set to seed 1 at every map start, the AI system's six and the "
-        "effects' to their fresh state, the script and featured-zone generators off the clock and the date; needs soundfreeze.on's site)");
+        "effects' to their fresh state, the script and featured-zone generators off the clock and the date; runs from SoundFreeze's map-start hook)");
 }
 
 }  // namespace SeedPin

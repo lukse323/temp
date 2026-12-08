@@ -14,7 +14,7 @@ Works with the **Steam** version and the **Xbox app / PC Game Pass** version (v1
 
 ## Install
 
-1. Download `crash-nst-fix-v1.0.0.zip` from the [latest release](../../releases/latest).
+1. Download `crash-nst-fix-v1.0.1.zip` from the [latest release](../../releases/latest).
 2. Open the game's folder:
    - **Steam:** in your library, right-click the game, then *Manage* > *Browse local files*.
    - **Xbox app:** `C:\XboxGames\Crash Bandicoot- N. Sane Trilogy\Content` (or the `XboxGames` folder on the drive
@@ -23,7 +23,7 @@ Works with the **Steam** version and the **Xbox app / PC Game Pass** version (v1
 4. Start the game as usual.
 
 The FPS counter in the top-left corner, in the game's own font, means the fix is running. The start screen also shows
-its version (`V1.0.0`) in the bottom-left corner.
+its version (`V1.0.1`) in the bottom-left corner.
 
 ![The start screen with the version and the FPS counter](images/start-screen.jpg)
 

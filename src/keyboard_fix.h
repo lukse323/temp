@@ -189,8 +189,7 @@ static void Install() {
         VirtualProtect(pollSlot, sizeof(void*), old, &discarded);
         counting = true;
     }
-    Log("keyboard fix: installed (zeroing call removed, key table refresh redirected, poll counting=%d); "
-        "delete keyboardfix.on to compare with the game's own refresh", counting ? 1 : 0);
+    Log("keyboard fix: installed (zeroing call removed, key table refresh redirected, poll counting=%d)", counting ? 1 : 0);
 }
 
 }  // namespace KeyboardFix

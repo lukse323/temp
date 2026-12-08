@@ -18,18 +18,65 @@
 
 
 static HMODULE g_real = nullptr;
-static char g_logPath[MAX_PATH] = { 0 };
+static char g_logPath[MAX_PATH] = { 0 };   // fix\fix.log, UTF-8; empty = no files (see DllMain)
 
+// ---------------- the fix folder's files ----------------
+// The fix's paths are UTF-8 and every file of the fix folder is opened through the wide API, so a game folder with any
+// letters works (the ANSI API would turn letters outside the system's code page into '?'). Every path is built from
+// g_logPath's folder plus a short name; DllMain leaves g_logPath empty (no files at all) when that would not fit in
+// MAX_PATH, so no path of the fix can overflow its buffer.
+static const size_t kLongestFixName = 64;  // the longest name put after the fix folder (a sheet's .tmp: 41 characters)
+static bool FixWide(const char* path, wchar_t* out, int n) {
+    if (!g_logPath[0]) return false;                    // (no fix folder: no files at all, see DllMain)
+    return path && path[0] && MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, path, -1, out, n) > 0;
+}
+static FILE* FixOpen(const char* path, const wchar_t* mode) {
+    wchar_t w[MAX_PATH];
+    FILE* f = nullptr;
+    if (!FixWide(path, w, MAX_PATH) || _wfopen_s(&f, w, mode) != 0) return nullptr;
+    return f;
+}
+static DWORD FixAttributes(const char* path) {
+    wchar_t w[MAX_PATH];
+    return FixWide(path, w, MAX_PATH) ? GetFileAttributesW(w) : INVALID_FILE_ATTRIBUTES;
+}
+static bool FixDelete(const char* path) {
+    wchar_t w[MAX_PATH];
+    return FixWide(path, w, MAX_PATH) && DeleteFileW(w);
+}
+static bool FixMove(const char* from, const char* to) {  // (replaces `to`: a file is written as .tmp, then moved)
+    wchar_t a[MAX_PATH], b[MAX_PATH];
+    return FixWide(from, a, MAX_PATH) && FixWide(to, b, MAX_PATH) && MoveFileExW(a, b, MOVEFILE_REPLACE_EXISTING);
+}
+static bool FixMakeFolder(const char* path) {
+    wchar_t w[MAX_PATH];
+    return FixWide(path, w, MAX_PATH) && (CreateDirectoryW(w, nullptr) || GetLastError() == ERROR_ALREADY_EXISTS);
+}
+// `data` written to `path` whole or not at all: to a .tmp of this process, then moved over `path`.
+static bool FixWriteWhole(const char* path, const void* data, size_t size) {
+    char tmp[MAX_PATH];
+    if (sprintf_s(tmp, "%s.%lu.tmp", path, GetCurrentProcessId()) < 0) return false;
+    FILE* f = FixOpen(tmp, L"wb");
+    bool ok = f && fwrite(data, 1, size, f) == size;
+    if (f && fclose(f) != 0) ok = false;
+    if (ok && FixMove(tmp, path)) return true;
+    FixDelete(tmp);
+    return false;
+}
+
+static SRWLOCK g_logLock = SRWLOCK_INIT;   // (lines come from the game's, the render, the loading and the fix's threads)
 static void Log(const char* fmt, ...) {
     if (!g_logPath[0]) return;
-    FILE* f = nullptr;
-    if (fopen_s(&f, g_logPath, "a") == 0 && f) {
+    AcquireSRWLockExclusive(&g_logLock);
+    FILE* f = FixOpen(g_logPath, L"a");
+    if (f) {
         va_list ap; va_start(ap, fmt);
         vfprintf(f, fmt, ap);
         va_end(ap);
         fputc('\n', f);
         fclose(f);
     }
+    ReleaseSRWLockExclusive(&g_logLock);
 }
 
 // ---------------- fix folder and built-in feature configuration ----------------
@@ -37,8 +84,8 @@ static void Log(const char* fmt, ...) {
 // counter side in fpspos.txt, Show FPS in showfps.txt, and generated DDS caches) live in
 // FIX_FOLDER beside dxgi.dll.
 // Feature switches (*.on) are answered directly from kReleaseOn[] without checking disk, and simulation
-// interpolation masks/lead values are fixed constants below (zero extrapolation lead: every rendered frame
-// interpolates between two computed 60 Hz simulation states, one step behind, for uniform frame pacing).
+// interpolation masks are fixed constants below (every rendered frame interpolates between two computed
+// 60 Hz simulation states, one step behind, for uniform frame pacing).
 #define FIX_FOLDER "fix"
 #define SHEET_DIR ""                                    // generated DDS sheets live directly inside FIX_FOLDER
 static const char* const kReleaseOn[] = { "simtick60.on", "keyboardfix.on", "soundfreeze.on",
@@ -62,8 +109,7 @@ static const char* const kReleaseOn[] = { "simtick60.on", "keyboardfix.on", "sou
 //   kNoFileMask2: includes HUD fruit/crate sheets (bits 1, 3), vehicle/water/ground bolts (bit 11),
 //                 per-frame visual-data blending (bit 12), box-light sheet timing (bit 13), even pacing (bit 22),
 //                 interpolated underwater caustic sheet (bit 24), and camera-space interpolation (bit 31).
-//   kNoFileLead:  {0, 0, 0} -> pure interpolation (one simulation step behind, no motion extrapolation).
-static const UINT32 kNoFileMask = 4294024775u, kNoFileMask2 = 2168979451u, kNoFileLead[3] = { 0, 0, 0 };
+static const UINT32 kNoFileMask = 4294024775u, kNoFileMask2 = 2168979451u;
 static DWORD ReleaseFileAttributes(const char* path) {
     const char* name = strrchr(path, '\\');
     name = name ? name + 1 : path;
@@ -73,7 +119,7 @@ static DWORD ReleaseFileAttributes(const char* path) {
             if (_stricmp(name, kReleaseOn[i]) == 0) return FILE_ATTRIBUTE_NORMAL;
         return INVALID_FILE_ATTRIBUTES;
     }
-    return GetFileAttributesA(path);
+    return FixAttributes(path);
 }
 #define GetFileAttributesA ReleaseFileAttributes
 
@@ -183,7 +229,7 @@ static ID3D11BlendState* g_hudBlend = nullptr;
 static ID3D11RasterizerState* g_hudRaster = nullptr;
 static ID3D11DepthStencilState* g_hudDepth = nullptr;
 static ID3D11ShaderResourceView* g_fontView = nullptr;   // game-font atlas for the FPS counter (premultiplied RGBA)
-static int g_fontW = 0, g_fontH = 0, g_fontWhiteX = 0;   // atlas dimensions and trailing 2x2 white block
+static int g_fontW = 0, g_fontH = 0;                     // atlas dimensions
 static bool g_hudReady = false;
 static const int kHudMaxQuads = 64;
 static float g_fontBuiltScale = 0.0f;      // the scale the atlas was made at (BuildHudFont)
@@ -210,7 +256,6 @@ static LARGE_INTEGER g_prevPresent = {};
 static int g_getBufferGame = 0;
 static int g_presentTick = 0;
 static UINT g_lastFlags = 0, g_lastInterval = 0;
-static const bool g_flipActive = false;
 
 // ---------------- FPS cap and RTSS limit tracking ----------------
 static volatile LONG g_effectiveFpsCap = 0; // Published cap: 0 = uncapped.
@@ -218,12 +263,10 @@ static volatile LONG g_effectiveFpsCap = 0; // Published cap: 0 = uncapped.
 // Profiles\<exe>.cfg (falling back to Profiles\Global) relative to the loaded RTSSHooks64.dll directory.
 static volatile LONG g_rtssCapX100 = 0;
 static int g_refreshHz = 0;
-static ULONGLONG g_refreshCheck = 0;
 static LONGLONG g_qpcFreqCap = 0;
 static LONGLONG g_capNextQpc = 0;     // limiter schedule: QPC time of the next present slot
 static int g_capScheduleFps = 0;      // cap the schedule was started for
 static int g_stickyCapFps = 0;
-static int g_lastMenuFps = -1;     // last in-game MAX FPS selection read (0 = uncapped)
 static void* g_optVec = nullptr;   // MAX FPS option vector, set by OptListAddHandler
 
 static int GetRefreshHz();
@@ -234,10 +277,6 @@ static int GetRefreshHz();
 // before committing. The manager value is the raw selection (0 or a MAX FPS list entry)
 // and updates as soon as a value is picked. -1 = not captured yet.
 static volatile LONG g_menuFpsValue = -1;
-static char g_savPath[MAX_PATH] = { 0 };   // %APPDATA%\Game\GraphicsOptions.sav (populated at attach, unused)
-
-// Unused legacy latch variable (logged by LogMenuState; live pacing follows g_menuFpsValue directly).
-static volatile LONG g_appliedFps = -1;
 
 // Derive the currently applied fps from the committed option-object field (raw interval).
 static int FieldDerivedFps() {
@@ -281,8 +320,8 @@ static void LoadLastMenuFps() {
         return;
     }
     // Accept 0 (uncapped) or 30..2000 (covers all menu entries and monitors above 720 Hz); anything else defaults to uncapped.
-    FILE* f = nullptr;
-    if (fopen_s(&f, g_lastCapPath, "r") != 0 || !f) return;
+    FILE* f = FixOpen(g_lastCapPath, L"r");
+    if (!f) return;
     int v = -1;
     if (fscanf_s(f, "%d", &v) == 1 && (v == 0 || (v >= 30 && v <= 2000))) {
         g_savedMenuFps = v;
@@ -298,24 +337,41 @@ static void LoadLastMenuFps() {
 static void SaveLastMenuFps() {
     LONG sel = InterlockedCompareExchange(&g_menuFpsValue, 0, 0);
     if (sel < 0 || sel > 2000 || sel == g_savedMenuFps || !g_lastCapPath[0]) return;
-    g_savedMenuFps = sel;
-    FILE* f = nullptr;
-    if (fopen_s(&f, g_lastCapPath, "w") == 0 && f) {
-        fprintf(f, "%d\r\n", (int)sel);
+    g_savedMenuFps = sel;                      // (also after a failed write: it is not tried again every frame)
+    FILE* f = FixOpen(g_lastCapPath, L"w");
+    if (f) {
+        fprintf(f, "%d\n", (int)sel);           // (text mode writes "\n" as CR LF)
         fclose(f);
     }
 }
 
+// The monitor the game's window is on (its window from the swap chain's creation), not the primary monitor: on a PC
+// with two monitors the game can run on the faster one.
+static HWND g_gameWindow = nullptr;
+static HMONITOR g_refreshMonitor = nullptr;            // the monitor g_refreshHz was read from
+
+static HMONITOR GameMonitor(char* device, size_t size) {   // device: "\\.\DISPLAYn", or "" for the primary monitor
+    device[0] = 0;
+    HMONITOR monitor = MonitorFromWindow(g_gameWindow, MONITOR_DEFAULTTOPRIMARY);
+    MONITORINFOEXA info = {};
+    info.cbSize = sizeof(info);
+    if (g_gameWindow && monitor && GetMonitorInfoA(monitor, &info)) strcpy_s(device, size, info.szDevice);
+    return monitor;
+}
+
 static int GetMaxRefreshForMode(UINT w, UINT h) {
+    char device[CCHDEVICENAME + 1];
+    GameMonitor(device, sizeof(device));
+    const char* dev = device[0] ? device : nullptr;
     if (!w || !h) {
         DEVMODEA cur = {};
         cur.dmSize = sizeof(cur);
-        if (EnumDisplaySettingsA(nullptr, ENUM_CURRENT_SETTINGS, &cur)) { w = cur.dmPelsWidth; h = cur.dmPelsHeight; }
+        if (EnumDisplaySettingsA(dev, ENUM_CURRENT_SETTINGS, &cur)) { w = cur.dmPelsWidth; h = cur.dmPelsHeight; }
     }
     DEVMODEA dm = {};
     dm.dmSize = sizeof(dm);
     DWORD best = 0;
-    for (DWORD i = 0; EnumDisplaySettingsA(nullptr, i, &dm); i++) {
+    for (DWORD i = 0; EnumDisplaySettingsA(dev, i, &dm); i++) {
         if (w && (dm.dmPelsWidth != w || dm.dmPelsHeight != h)) continue;
         if (dm.dmDisplayFrequency <= 1) continue;
         if (dm.dmDisplayFrequency > best) best = dm.dmDisplayFrequency;
@@ -323,10 +379,22 @@ static int GetMaxRefreshForMode(UINT w, UINT h) {
     return (int)best;
 }
 
+// The highest refresh rate of the game's monitor at its current mode. Read again when the window is on another monitor
+// (looked at once a second) or after a resize (ResizeTarget / ResizeBuffers set g_refreshHz to 0).
 static int GetRefreshHz() {
+    static ULONGLONG lookedAt = 0;
+    ULONGLONG now = GetTickCount64();
+    if (g_refreshHz && now - lookedAt >= 1000) {
+        lookedAt = now;
+        if (MonitorFromWindow(g_gameWindow, MONITOR_DEFAULTTOPRIMARY) != g_refreshMonitor) g_refreshHz = 0;
+    }
     if (!g_refreshHz) {
-        g_refreshHz = GetMaxRefreshForMode(0, 0);
-        Log("target refresh for current mode: %d Hz (max supported)", g_refreshHz);
+        char device[CCHDEVICENAME + 1];
+        g_refreshMonitor = GameMonitor(device, sizeof(device));
+        int hz = GetMaxRefreshForMode(0, 0);
+        g_refreshHz = hz;
+        lookedAt = now;
+        Log("target refresh for current mode: %d Hz (max supported, monitor %s)", hz, device[0] ? device : "primary");
     }
     return g_refreshHz;
 }
@@ -373,7 +441,7 @@ namespace SimTick { static bool LoadHold60(); }   // (a load above 60 runs at 60
 // FIX_FOLDER\fpspos.txt ("top-left" or "top-right"; anything else = top-left) and FIX_FOLDER\showfps.txt ("on" or
 // "off"; anything but "off" = on) are read once at start (LoadHudSettings) and written when a value changes, from
 // PresentPacing (SaveHudSettings), never from the input or GUI threads. Show FPS Off hides only the counter.
-// The counter has one size (it scales with the picture's height) and the fix has no keys of its own.
+// The counter scales with the picture's height.
 enum { kHudRight = 1 };
 static volatile LONG g_hudCorner = 0;                   // 0 = top left, kHudRight = top right
 static LONG g_savedHudCorner = 0;                       // last side on disk (fpspos.txt)
@@ -386,7 +454,7 @@ static LONG g_savedShowFps = 1;                         // last value on disk (s
 // from the left and top, only while the start screen's levels are loaded (the title, the game choice and its menus:
 // sim_tick.h's FrontEnd() sets g_frontEndNow every frame). Never in a level. The font has the digits, the space and
 // A B D E F M O P S T V . for it (hud_font_load.h). The log has the version at start too.
-#define FIX_VERSION "1.0.0"
+#define FIX_VERSION "1.0.1"
 static const char kVersionLine[] = "V" FIX_VERSION;
 static volatile LONG g_frontEndNow = 0;                 // 1 while the start screen's levels are loaded (sim_tick.h)
 
@@ -415,7 +483,7 @@ static void LoadHudSettings() {
     char path[MAX_PATH];
     FILE* f = nullptr;
     LONG corner = 0;
-    if (HudFilePath("fpspos.txt", path, sizeof(path)) && fopen_s(&f, path, "r") == 0 && f) {
+    if (HudFilePath("fpspos.txt", path, sizeof(path)) && (f = FixOpen(path, L"r")) != nullptr) {
         char word[32] = { 0 };
         if (fscanf_s(f, "%31s", word, (unsigned)sizeof(word)) == 1)
             for (int i = 0; i < 2; i++)
@@ -428,7 +496,7 @@ static void LoadHudSettings() {
 
     LONG show = 1;                                      // (no file, or anything but "off": On)
     f = nullptr;
-    if (HudFilePath("showfps.txt", path, sizeof(path)) && fopen_s(&f, path, "r") == 0 && f) {
+    if (HudFilePath("showfps.txt", path, sizeof(path)) && (f = FixOpen(path, L"r")) != nullptr) {
         char word[32] = { 0 };
         if (fscanf_s(f, "%31s", word, (unsigned)sizeof(word)) == 1 && _stricmp(word, "off") == 0) show = 0;
         fclose(f);
@@ -441,21 +509,26 @@ static void LoadHudSettings() {
 static void SaveHudSettings() {
     char path[MAX_PATH];
     LONG corner = InterlockedCompareExchange(&g_hudCorner, 0, 0);
+    // (a value is marked saved also when its file can't be written, e.g. a read-only folder: not tried every frame)
     if (corner >= 0 && corner <= 1 && corner != g_savedHudCorner) {
-        FILE* f = nullptr;
-        if (HudFilePath("fpspos.txt", path, sizeof(path)) && fopen_s(&f, path, "w") == 0 && f) {
+        g_savedHudCorner = corner;
+        FILE* f = HudFilePath("fpspos.txt", path, sizeof(path)) ? FixOpen(path, L"w") : nullptr;
+        if (f) {
             fprintf(f, "%s\n", kHudCornerNames[corner]);
             fclose(f);
-            g_savedHudCorner = corner;
+        } else {
+            Log("fps counter: fpspos.txt can't be written");
         }
     }
     LONG show = InterlockedCompareExchange(&g_showFps, 0, 0);
     if ((show == 0 || show == 1) && show != g_savedShowFps) {
-        FILE* f = nullptr;
-        if (HudFilePath("showfps.txt", path, sizeof(path)) && fopen_s(&f, path, "w") == 0 && f) {
+        g_savedShowFps = show;
+        FILE* f = HudFilePath("showfps.txt", path, sizeof(path)) ? FixOpen(path, L"w") : nullptr;
+        if (f) {
             fprintf(f, "%s\n", show ? "on" : "off");
             fclose(f);
-            g_savedShowFps = show;
+        } else {
+            Log("fps counter: showfps.txt can't be written");
         }
     }
 }
@@ -466,28 +539,30 @@ static void LoadRtssCap() {                            // (once a second; see g_
     if (last && nowMs - last < 1000) return;
     last = nowMs;
     LONG value = 0;
-    char file[MAX_PATH] = "RTSS not in the game";
-    HMODULE hooks = GetModuleHandleA("RTSSHooks64.dll");
+    wchar_t file[1024] = L"RTSS not in the game";       // (wide and long: RTSS's folder can have any letters and length)
+    HMODULE hooks = GetModuleHandleW(L"RTSSHooks64.dll");
     if (hooks) {
-        char folder[MAX_PATH] = { 0 }, exe[MAX_PATH] = { 0 };
-        GetModuleFileNameA(hooks, folder, MAX_PATH);
-        GetModuleFileNameA(nullptr, exe, MAX_PATH);
-        char* slash = strrchr(folder, '\\');
-        const char* exeName = strrchr(exe, '\\') ? strrchr(exe, '\\') + 1 : exe;
-        if (slash) {
+        wchar_t folder[1024] = { 0 }, exe[1024] = { 0 };
+        DWORD nf = GetModuleFileNameW(hooks, folder, 1024), ne = GetModuleFileNameW(nullptr, exe, 1024);
+        wchar_t* slash = nf && nf < 1024 ? wcsrchr(folder, L'\\') : nullptr;
+        const wchar_t* exeName = ne && ne < 1024 && wcsrchr(exe, L'\\') ? wcsrchr(exe, L'\\') + 1 : nullptr;
+        if (slash && exeName) {
             *(slash + 1) = 0;
-            sprintf_s(file, "%sProfiles\\%s.cfg", folder, exeName);
-            if (GetFileAttributesA(file) == INVALID_FILE_ATTRIBUTES) sprintf_s(file, "%sProfiles\\Global", folder);
-            UINT limit = GetPrivateProfileIntA("Framerate", "Limit", 0, file);
-            UINT denominator = GetPrivateProfileIntA("Framerate", "LimitDenominator", 1, file);
-            if (denominator == 0) denominator = 1;
-            value = (LONG)(((ULONGLONG)limit * 100ULL) / denominator);
+            if (_snwprintf_s(file, _TRUNCATE, L"%sProfiles\\%s.cfg", folder, exeName) >= 0) {
+                if (GetFileAttributesW(file) == INVALID_FILE_ATTRIBUTES) _snwprintf_s(file, _TRUNCATE, L"%sProfiles\\Global", folder);
+                UINT limit = GetPrivateProfileIntW(L"Framerate", L"Limit", 0, file);
+                UINT denominator = GetPrivateProfileIntW(L"Framerate", L"LimitDenominator", 1, file);
+                if (denominator == 0) denominator = 1;
+                value = (LONG)(((ULONGLONG)limit * 100ULL) / denominator);
+            }
         }
     }
     static LONG told = -1;
     if (value != told) {
         told = value;
-        Log("rtss: frame limit %ld.%02ld fps (%s)", value / 100, value % 100, file);
+        char shown[1024 * 3] = "";
+        WideCharToMultiByte(CP_UTF8, 0, file, -1, shown, sizeof(shown), nullptr, nullptr);
+        Log("rtss: frame limit %ld.%02ld fps (%s)", value / 100, value % 100, shown);
     }
     InterlockedExchange(&g_rtssCapX100, value);
 }
@@ -512,7 +587,6 @@ static void PresentPacing(UINT& interval, UINT rawInterval) {
     // of leaving it to vsync, which loses a whole refresh on every late frame.
     else if (rawInterval == 1 && refresh > 0) capFps = refresh;
     InterlockedExchange(&g_effectiveFpsCap,capFps);
-    g_lastMenuFps = menu;
     interval = (rawInterval <= 1) ? rawInterval : 1;
     if ((g_presentTick % 240) == 0) LogMenuState();
     // While a load runs above a 60 cap (uncapped too), each of its frames takes one 1/60 s step (sim_tick.h), so the
@@ -576,7 +650,7 @@ static void LoadMenuFpsList() {
     if (!HudFilePath("maxfps_list.txt", path, sizeof(path))) return;
     FILE* f = nullptr;
     if (GetFileAttributesA(path) == INVALID_FILE_ATTRIBUTES) {
-        if (fopen_s(&f, path, "w") == 0 && f) {
+        if ((f = FixOpen(path, L"w")) != nullptr) {
             // (text mode: "\n" is written as CR LF; a "\r\n" here would be CR CR LF = a blank line between lines)
             fputs("# The MAX FPS choices in Graphics Options. The fix reads this file once, when the game starts.\n"
                   "# Write the values you want, separated by commas. The menu shows them from low to high.\n"
@@ -589,7 +663,7 @@ static void LoadMenuFpsList() {
         }
         return;
     }
-    if (fopen_s(&f, path, "r") != 0 || !f) { Log("max fps list: maxfps_list.txt can't be read, the default list"); return; }
+    if ((f = FixOpen(path, L"r")) == nullptr) { Log("max fps list: maxfps_list.txt can't be read, the default list"); return; }
     int vals[kMenuFpsMaxCount] = { 0 }, count = 0, skipped = 0, over = 0;
     char line[512];
     while (fgets(line, sizeof(line), f)) {
@@ -685,8 +759,8 @@ static void LogMenuState() {
         } else {
             count = -1;
         }
-        Log("maxfps ui: sync_interval=%d -> %d fps | mgr=%d applied=%d | count=%d cursor=%d list=[%s]",
-            field, field ? refresh / field : 0, (int)g_menuFpsValue, (int)g_appliedFps, count, cursor, vals);
+        Log("maxfps ui: sync_interval=%d -> %d fps | mgr=%d | count=%d cursor=%d list=[%s]",
+            field, field ? refresh / field : 0, (int)g_menuFpsValue, count, cursor, vals);
     } __except (EXCEPTION_EXECUTE_HANDLER) {
         g_optVec = nullptr;
     }
@@ -726,6 +800,8 @@ static bool InstallMenuValueHook() {
     stub[0] = 0x48; stub[1] = 0xB8;
     *(UINT64*)(stub + 2) = (UINT64)&OptListAddHandler;
     stub[10] = 0xFF; stub[11] = 0xE0;
+    FlushInstructionCache(GetCurrentProcess(), stub, 12);
+    g_origOptListAdd = (PFN_OptListAdd)origAdd;         // (set before a site leads to the handler, which calls it)
     DWORD old = 0;
     for (int k = 0; k < siteCount; k++) {
         if (!VirtualProtect(sites[k], 5, PAGE_EXECUTE_READWRITE, &old)) continue;
@@ -733,8 +809,8 @@ static bool InstallMenuValueHook() {
         if (target > 0x7fffffffLL || target < (-0x7fffffffLL - 1)) { Log("menu hook: site %d out of range", k); VirtualProtect(sites[k], 5, old, &old); continue; }
         *(INT32*)(sites[k] + 1) = (INT32)target;
         VirtualProtect(sites[k], 5, old, &old);
+        FlushInstructionCache(GetCurrentProcess(), sites[k], 5);
     }
-    g_origOptListAdd = (PFN_OptListAdd)origAdd;
     Log("menu hook installed: MAX FPS list = %d values (maxfps_list.txt)", g_menuFpsCount);
     return true;
 }
@@ -786,7 +862,7 @@ static bool DetourOn(void* target, void* detour, void** original, const char* na
             MH_STATUS s = MH_CreateHook(target, detour, original);
             if (s == MH_OK) s = MH_EnableHook(target);
             ok = s == MH_OK;
-            if (ok) Log("detour: %s (DXGI's code at %p)", name, target);
+            if (ok) Log("detour: %s (code at %p)", name, target);
             else { Log("detour: %s at %p FAILED: %s", name, target, MH_StatusToString(s)); *original = nullptr; }
         }
     }
@@ -811,6 +887,7 @@ static HRESULT STDMETHODCALLTYPE DetourResizeTarget(IDXGISwapChain* sc, const DX
     t_inResize++;
     HRESULT hr = g_realResizeTarget(sc, mode);
     t_inResize--;
+    g_refreshHz = 0;                                    // (the mode changed: read again)
     return hr;
 }
 
@@ -1064,7 +1141,8 @@ static void BuildHudFont(float scale) {
         wchar_t pak[MAX_PATH] = L"";
         DWORD n = GetModuleFileNameW(nullptr, pak, MAX_PATH);
         wchar_t* slash = n && n < MAX_PATH ? wcsrchr(pak, L'\\') : nullptr;
-        if (slash) { slash[1] = 0; wcscat_s(pak, L"archives\\4ktextures_essentialui.pak"); }
+        if (slash && wcslen(pak) + 36 < MAX_PATH) { slash[1] = 0; wcscat_s(pak, L"archives\\4ktextures_essentialui.pak"); }
+        else pak[0] = 0;                                        // (a game folder path too long: no font, said in the log)
         char note[256];
         HudFontLoad(pak, note, sizeof(note));
         Log("fps counter font: %s", note);
@@ -1144,7 +1222,6 @@ static void BuildHudFont(float scale) {
     else {
         g_fontW = total;
         g_fontH = h;
-        g_fontWhiteX = whiteX;
         Log("fps counter font: scale %.3f, %d x %d", scale, total, h);
     }
     free(cover);
@@ -1283,12 +1360,12 @@ static void LogPresentStats(bool force) {
     double elapsed = double(now.QuadPart - g_statLast.QuadPart) / double(g_qpcFreq.QuadPart);
     if (!force && elapsed < 2.0) return;
     double fps = elapsed > 0 ? g_statFrames / elapsed : 0.0;
-    Log("STAT presents=%d fps=%.1f gap_avg=%.2fms gap_min=%.2f gap_max=%.2f getbuffer_game=%d interval=%u flags=0x%x flip=%d",
+    Log("STAT presents=%d fps=%.1f gap_avg=%.2fms gap_min=%.2f gap_max=%.2f getbuffer_game=%d interval=%u flags=0x%x",
         g_statFrames, fps,
         g_statFrames ? g_statGapSum / g_statFrames : 0.0,
         g_statGapMin > 1e8 ? 0.0 : g_statGapMin,
         g_statGapMax,
-        g_getBufferGame, g_lastInterval, g_lastFlags, g_flipActive ? 1 : 0);
+        g_getBufferGame, g_lastInterval, g_lastFlags);
     g_statFrames = 0; g_statGapSum = 0; g_statGapMin = 1e9; g_statGapMax = 0;
     g_statLast = now;
 }
@@ -1309,7 +1386,6 @@ static HRESULT PresentBody(IDXGISwapChain* sc, UINT interval, UINT flags, PFN_Pr
     if (InterlockedCompareExchange(&g_menuPatchStarted, 1, 0) == 0) {
         InstallMenuValueHook();
     }
-    if (g_flipActive) flags &= ~(DXGI_PRESENT_DO_NOT_SEQUENCE | DXGI_PRESENT_RESTART);
     g_lastInterval = interval;
     g_lastFlags = flags;
     t_inPresent++;
@@ -1367,7 +1443,7 @@ static HRESULT STDMETHODCALLTYPE TablePresent1(IDXGISwapChain1* sc1, UINT interv
     return Present1Body(sc1, interval, flags, params, g_tablePresent1);
 }
 static void OwnPresentTable(IDXGISwapChain* sc) {
-    static void* own[64];                                       // (IDXGISwapChain4 has 41 entries)
+    static void* own[41];                                       // (IDXGISwapChain4's 41 entries: no more to read)
     void** table = *(void***)sc;
     memcpy(own, table, sizeof(own));
     g_tablePresent = (PFN_Present)table[8];
@@ -1379,24 +1455,22 @@ static void OwnPresentTable(IDXGISwapChain* sc) {
         (void*)g_tablePresent, (void*)g_tablePresent1);
 }
 
-// Release cached back-buffer RTVs before ResizeBuffers. Under flip-model presentation, DXGI requires at least
-// 2 buffers (count 1 returns DXGI_ERROR_INVALID_CALL; count 0 preserves the current count).
-static UINT FlipBufferCount(UINT n) { return (g_flipActive && n == 1) ? 2u : n; }
-static void LogResize(const char* what, UINT n0, UINT n, UINT w, UINT h, DXGI_FORMAT f, UINT fl, HRESULT hr) {
+// Release cached back-buffer RTVs before ResizeBuffers.
+static void LogResize(const char* what, UINT n, UINT w, UINT h, DXGI_FORMAT f, UINT fl, HRESULT hr) {
     static volatile LONG logged = 0;
     if (InterlockedIncrement(&logged) <= 32)
-        Log("%s: buffers %u%s%u, %ux%u format %u flags 0x%x -> hr 0x%08lx", what, n0, n0 != n ? " -> " : " = ", n,
+        Log("%s: buffers %u, %ux%u format %u flags 0x%x -> hr 0x%08lx", what, n,
             w, h, (unsigned)f, fl, (unsigned long)hr);
 }
 static HRESULT STDMETHODCALLTYPE DetourResizeBuffers(IDXGISwapChain* sc, UINT n, UINT w, UINT h, DXGI_FORMAT f, UINT fl) {
     if (!IsGameSwapChain(sc) || t_inResize) return g_realResizeBuffers(sc, n, w, h, f, fl);
     ReleaseHud();
     g_hudInitTried = false;
-    UINT n2 = FlipBufferCount(n);
     t_inResize++;
-    HRESULT hr = g_realResizeBuffers(sc, n2, w, h, f, fl);
+    HRESULT hr = g_realResizeBuffers(sc, n, w, h, f, fl);
     t_inResize--;
-    LogResize("ResizeBuffers", n, n2, w, h, f, fl, hr);
+    g_refreshHz = 0;                                    // (a mode or monitor change: read again)
+    LogResize("ResizeBuffers", n, w, h, f, fl, hr);
     return hr;
 }
 static HRESULT STDMETHODCALLTYPE DetourResizeBuffers1(IDXGISwapChain3* sc3, UINT n, UINT w, UINT h, DXGI_FORMAT f, UINT fl,
@@ -1404,11 +1478,11 @@ static HRESULT STDMETHODCALLTYPE DetourResizeBuffers1(IDXGISwapChain3* sc3, UINT
     if (!IsGameSwapChain(sc3) || t_inResize) return g_realResizeBuffers1(sc3, n, w, h, f, fl, mask, queues);
     ReleaseHud();
     g_hudInitTried = false;
-    UINT n2 = (mask || queues) ? n : FlipBufferCount(n);   // (per-buffer arrays hold n entries: left as given)
     t_inResize++;
-    HRESULT hr = g_realResizeBuffers1(sc3, n2, w, h, f, fl, mask, queues);
+    HRESULT hr = g_realResizeBuffers1(sc3, n, w, h, f, fl, mask, queues);
     t_inResize--;
-    LogResize("ResizeBuffers1", n, n2, w, h, f, fl, hr);
+    g_refreshHz = 0;                                    // (a mode or monitor change: read again)
+    LogResize("ResizeBuffers1", n, w, h, f, fl, hr);
     return hr;
 }
 
@@ -1479,7 +1553,10 @@ static HRESULT STDMETHODCALLTYPE HookCreateSwapChain(IDXGIFactory* self, IUnknow
     DXGI_SWAP_CHAIN_DESC* pd = desc;
     if (desc) {
         d = *desc;
-        int hz = GetRefreshHz();
+        if (d.OutputWindow) { g_gameWindow = d.OutputWindow; g_refreshHz = 0; }
+        // (fullscreen at its own size: that mode's highest rate; windowed: the monitor's current mode's)
+        int hz = !d.Windowed && d.BufferDesc.Width && d.BufferDesc.Height
+                     ? GetMaxRefreshForMode(d.BufferDesc.Width, d.BufferDesc.Height) : GetRefreshHz();
         if (hz > 0 && d.BufferDesc.RefreshRate.Numerator != (UINT)hz) {
             static bool loggedRr = false;
             if (!loggedRr) {
@@ -1500,6 +1577,7 @@ static HRESULT STDMETHODCALLTYPE HookCreateSwapChain(IDXGIFactory* self, IUnknow
 }
 static HRESULT STDMETHODCALLTYPE HookCreateSwapChainForHwnd(IDXGIFactory2* self, IUnknown* dev, HWND hwnd, const DXGI_SWAP_CHAIN_DESC1* desc, const DXGI_SWAP_CHAIN_FULLSCREEN_DESC* fd, IDXGIOutput* o, IDXGISwapChain1** out) {
     if (t_inCreate) return g_realCreateSwapChainForHwnd(self, dev, hwnd, desc, fd, o, out);
+    if (hwnd) { g_gameWindow = hwnd; g_refreshHz = 0; }
     DXGI_SWAP_CHAIN_DESC1 d = {};
     const DXGI_SWAP_CHAIN_DESC1* pd = desc;
     if (desc) {
@@ -1509,7 +1587,7 @@ static HRESULT STDMETHODCALLTYPE HookCreateSwapChainForHwnd(IDXGIFactory2* self,
     DXGI_SWAP_CHAIN_FULLSCREEN_DESC fdLocal = {};
     const DXGI_SWAP_CHAIN_FULLSCREEN_DESC* pfd = fd;
     if (fd && !fd->Windowed) {
-        int hz = GetRefreshHz();
+        int hz = desc && desc->Width && desc->Height ? GetMaxRefreshForMode(desc->Width, desc->Height) : GetRefreshHz();
         if (hz > 0) {
             fdLocal = *fd;
             fdLocal.RefreshRate.Numerator = (UINT)hz;
@@ -1615,11 +1693,11 @@ extern "C" HRESULT WINAPI ApplyCompatResolutionQuirking(UINT a, void* b) {
     if (!f) { f = (fn_t)GetProcAddress(g_real, "ApplyCompatResolutionQuirking"); if (!f) return S_OK; }
     return f(a, b);
 }
-extern "C" HRESULT WINAPI CompatString(const char* a, void* b) {
-    typedef HRESULT(WINAPI* fn_t)(const char*, void*);
+extern "C" HRESULT WINAPI CompatString(const char* a, ULONG* b, char* c, BOOL d) {   // (all four arguments passed on)
+    typedef HRESULT(WINAPI* fn_t)(const char*, ULONG*, char*, BOOL);
     static fn_t f = nullptr;
     if (!f) { f = (fn_t)GetProcAddress(g_real, "CompatString"); if (!f) return E_NOTIMPL; }
-    return f(a, b);
+    return f(a, b, c, d);
 }
 extern "C" HRESULT WINAPI CompatValue(const char* a, void* b) {
     typedef HRESULT(WINAPI* fn_t)(const char*, void*);
@@ -1657,11 +1735,11 @@ extern "C" void WINAPI DXGIDumpJournal(void* a) {
     if (!f) { f = (fn_t)GetProcAddress(g_real, "DXGIDumpJournal"); if (!f) return; }
     f(a);
 }
-extern "C" void WINAPI DXGIReportAdapterConfiguration(void) {
-    typedef void(WINAPI* fn_t)(void);
+extern "C" void WINAPI DXGIReportAdapterConfiguration(void* a) {   // (its one argument passed on)
+    typedef void(WINAPI* fn_t)(void*);
     static fn_t f = nullptr;
     if (!f) { f = (fn_t)GetProcAddress(g_real, "DXGIReportAdapterConfiguration"); if (!f) return; }
-    f();
+    f(a);
 }
 extern "C" HRESULT WINAPI PIXBeginCapture(UINT a, const void* b) {
     typedef HRESULT(WINAPI* fn_t)(UINT, const void*);
@@ -1736,8 +1814,8 @@ static void RaiseTimerResolution() {
 
 // ---------------- Sleep IAT hook: neutralize the engine frame-pump sleep ----------------
 // The engine's frame pacer (exe+0x27C80) calls Sleep(1) once per frame from
-// exe+0x27C95; that wait quantizes to the SYSTEM timer tick, which was the
-// ~400 fps wall and made the fps follow other apps' timer requests. Convert only
+// exe+0x27C95; that wait quantizes to the SYSTEM timer tick, which caps framerate
+// near ~400 fps and makes the fps follow other apps' timer requests. Convert only
 // that call site to Sleep(0) so the pump yields and the fix's QPC limiter owns pacing.
 typedef VOID(WINAPI* PFN_Sleep)(DWORD);
 static PFN_Sleep g_realSleep = nullptr;
@@ -1967,48 +2045,6 @@ static void InstallMenuValueSpy() {
     }
 }
 
-// ---------------- APPLY latch: options apply handler (exe+0x302420, unused) ----------------
-// Unused trampoline for the graphics-options APPLY routine; live pacing follows g_menuFpsValue directly.
-static void InstallApplyLatch() {
-    BYTE* base = (BYTE*)GetModuleHandleW(nullptr);
-    if (!base) return;
-    BYTE* site = base + 0x302420;
-    static const BYTE expect[12] = { 0x48,0x89,0x5C,0x24,0x18, 0x55, 0x56,0x57, 0x41,0x56, 0x41,0x57 };
-    if (memcmp(site, expect, sizeof(expect)) != 0) {
-        Log("apply latch: pattern mismatch, skipped");
-        return;
-    }
-    BYTE* stub = nullptr;
-    for (INT64 delta = 0x1000000; delta < 0x70000000 && !stub; delta += 0x1000000) {
-        stub = (BYTE*)VirtualAlloc(base + delta, 0x1000, MEM_RESERVE | MEM_COMMIT, PAGE_EXECUTE_READWRITE);
-        if (!stub) stub = (BYTE*)VirtualAlloc(base - delta, 0x1000, MEM_RESERVE | MEM_COMMIT, PAGE_EXECUTE_READWRITE);
-    }
-    if (!stub) { Log("apply latch: no stub allocation"); return; }
-    BYTE* p = stub;
-    *p++ = 0x48; *p++ = 0xB8; *(UINT64*)p = (UINT64)&g_menuFpsValue; p += 8;    // mov rax, &g_menuFpsValue
-    *p++ = 0x44; *p++ = 0x8B; *p++ = 0x10;             // mov r10d, [rax]
-    *p++ = 0x41; *p++ = 0x83; *p++ = 0xFA; *p++ = 0x00; // cmp r10d, 0
-    BYTE* jl1 = p; *p++ = 0x7C; p += 1;                // jl skip
-    *p++ = 0x48; *p++ = 0xB8; *(UINT64*)p = (UINT64)&g_appliedFps; p += 8;      // mov rax, &g_appliedFps
-    *p++ = 0x44; *p++ = 0x89; *p++ = 0x10;             // mov [rax], r10d
-    BYTE* skip = p;
-    memcpy(p, expect, 12); p += 12;                    // original prologue
-    *p++ = 0x49; *p++ = 0xBB; *(UINT64*)p = (UINT64)(base + 0x30242c); p += 8;  // mov r11, back
-    *p++ = 0x41; *p++ = 0xFF; *p++ = 0xE3;             // jmp r11
-    jl1[1] = (BYTE)(skip - (jl1 + 2));
-    DWORD old = 0;
-    if (VirtualProtect(site, 12, PAGE_EXECUTE_READWRITE, &old)) {
-        site[0] = 0x48; site[1] = 0xB8;
-        *(UINT64*)(site + 2) = (UINT64)stub;
-        site[10] = 0xFF; site[11] = 0xE0;
-        VirtualProtect(site, 12, old, &old);
-        FlushInstructionCache(GetCurrentProcess(), site, 12);
-        Log("apply latch installed (fps cap changes only on APPLY)");
-    } else {
-        Log("apply latch: VirtualProtect failed");
-    }
-}
-
 #include "keyboard_fix.h"
 #include "seed_pin.h"            // deterministic RNG state at map start; clock/date RNG hooks
 #include "sound_freeze.h"
@@ -2016,7 +2052,7 @@ static void InstallApplyLatch() {
 #include "device_poll.h"         // DirectInput HID scan only on device arrival/removal
 #include "turn_owner.h"          // same-update turning tie-breaker and deferred turning updates
 #include "lookat_probe.h"        // preserve yaw on vertical look-at directions
-#include "havok_threads.h"       // physics on one thread (havokst.on)
+#include "havok_threads.h"       // physics on one thread
 #include "walk_order.h"          // deterministic address-sorted behavior state walk
 #include "network_pool.h"        // raise MP_NETWORK pool from 4820 to 8192 KiB
 #include "leaderboard_entries.h" // fix leaderboard entry list ownership leak
@@ -2068,11 +2104,11 @@ static void LateInstall(const char* from) {
         SheetLaunch::Start();
         MenuRows::Install();            // (Xbox: populator 0x7f3d10, vtable slots via Exe::Slot, the inlined helpers
                                         // done by the fix itself)
-        Log("xbox: every release piece installed; the development-only tools stay off on this build");
+        Log("xbox: all patches installed");
         InterlockedExchange(&g_lateState, 2);
         return;
     }
-    HavokThreads::Patch(from);      // (havokst.on; normally done earlier, at MemoryConfiguration.igz)
+    HavokThreads::Patch(from);      // (normally done earlier, at MemoryConfiguration.igz)
     InstallSleepHook();
     ApplySpinnerFix();
     ApplyFpsListFix();
@@ -2101,42 +2137,50 @@ BOOL WINAPI DllMain(HINSTANCE hinst, DWORD reason, LPVOID) {
     if (reason == DLL_PROCESS_ATTACH) {
         DisableThreadLibraryCalls(hinst);
         g_selfModule = hinst;
-        // All runtime files (including the log, fix.log) live in FIX_FOLDER beside dxgi.dll.
-        GetModuleFileNameA(hinst, g_logPath, MAX_PATH);
-        char* slash = strrchr(g_logPath, '\\');
-        if (slash) *(slash + 1) = 0;
-        strcat_s(g_logPath, FIX_FOLDER);
-        CreateDirectoryA(g_logPath, nullptr);           // no-op if already present
-        strcat_s(g_logPath, "\\fix.log");
+        // All runtime files (including the log, fix.log) live in FIX_FOLDER beside dxgi.dll. The paths are UTF-8 (see
+        // FixOpen). When the folder's path is too long for every name the fix puts in it, the fix keeps no files at all.
+        {
+            wchar_t self[MAX_PATH];
+            DWORD n = GetModuleFileNameW(hinst, self, MAX_PATH);
+            wchar_t* slash = n && n < MAX_PATH ? wcsrchr(self, L'\\') : nullptr;
+            char folder[MAX_PATH * 3] = "";
+            if (slash) {
+                slash[1] = 0;
+                int bytes = WideCharToMultiByte(CP_UTF8, 0, self, -1, folder, sizeof(folder), nullptr, nullptr);   // (with its 0)
+                if (bytes > 0 && (size_t)bytes + strlen(FIX_FOLDER) + 1 + kLongestFixName < MAX_PATH) {
+                    strcpy_s(g_logPath, folder);
+                    strcat_s(g_logPath, FIX_FOLDER);
+                    FixMakeFolder(g_logPath);
+                    strcat_s(g_logPath, "\\fix.log");
+                }
+            }
+        }
         {   // rotate the log once it exceeds 4 MB
+            wchar_t w[MAX_PATH];
             WIN32_FILE_ATTRIBUTE_DATA d;
-            if (GetFileAttributesExA(g_logPath, GetFileExInfoStandard, &d) && (d.nFileSizeHigh || d.nFileSizeLow > 4u * 1024 * 1024))
-                DeleteFileA(g_logPath);
+            if (FixWide(g_logPath, w, MAX_PATH) && GetFileAttributesExW(w, GetFileExInfoStandard, &d) &&
+                (d.nFileSizeHigh || d.nFileSizeLow > 4u * 1024 * 1024))
+                DeleteFileW(w);
         }
         Log("---- fix loaded (Unofficial PC Patch " FIX_VERSION ", built " __DATE__ " " __TIME__ ") ----");
-        {
-            // Flip-model rewrite stays disabled (FLIP_DISCARD breaks BitBlt window capture and stops presenting when minimized).
-            Log("flip-model rewrite DISABLED (a release has it off)");
-            strcpy_s(g_lastCapPath, g_logPath);
-            char* s4 = strrchr(g_lastCapPath, '\\');
-            if (s4) *(s4 + 1) = 0;
-            strcat_s(g_lastCapPath, "maxfps_last.txt");
+        LoadReal();
+        if (!g_real) { Log("failed to load real dxgi.dll"); return FALSE; }
+        Exe::Init();
+        if (Exe::steam || Exe::xbox) {      // (an unknown version: nothing but fix.log, which says why)
+            if (g_logPath[0]) {
+                strcpy_s(g_lastCapPath, g_logPath);
+                char* s4 = strrchr(g_lastCapPath, '\\');
+                if (s4) *(s4 + 1) = 0;
+                strcat_s(g_lastCapPath, "maxfps_last.txt");
+            }
             LoadMenuFpsList();              // (maxfps_list.txt: the MAX FPS choices, read once here)
             LoadLastMenuFps();
             FitRememberedFpsToList();
             LoadHudSettings();
-        }
-        LoadReal();
-        if (!g_real) { Log("failed to load real dxgi.dll"); return FALSE; }
-        RaiseTimerResolution();
-        Exe::Init();
-        if (Exe::steam || Exe::xbox) NetworkPool::Install();   // installed in DllMain because pools initialize before DXGI factory creation
-                                                               // (it uses no exe address: the Xbox build's MemoryConfiguration.igz is
-                                                               // the same as Steam's)
-        {
-            char appdata[MAX_PATH] = { 0 };
-            if (GetEnvironmentVariableA("APPDATA", appdata, MAX_PATH))
-                sprintf_s(g_savPath, "%s\\Game\\GraphicsOptions.sav", appdata);
+            RaiseTimerResolution();
+            NetworkPool::Install();         // installed in DllMain because pools initialize before DXGI factory creation
+                                            // (it uses no exe address: the Xbox build's MemoryConfiguration.igz is
+                                            // the same as Steam's)
         }
         pCreateDXGIFactory = (PFN_CreateDXGIFactory)GetProcAddress(g_real, "CreateDXGIFactory");
         pCreateDXGIFactory1 = (PFN_CreateDXGIFactory1)GetProcAddress(g_real, "CreateDXGIFactory1");

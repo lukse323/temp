@@ -14,7 +14,7 @@
 // While paused, loading, in the front end (StartScreen), or under an engine-imposed fixed step, exe+0x169b90
 // runs directly; at 20..60 FPS caps, even-timing supplies exact 1/cap integer-unit steps via clock+0x38.
 //
-// Bitmask layout (mask = kNoFileMask, mask2 = kNoFileMask2; lead = 0, always interpolating one step behind):
+// Bitmask layout (mask = kNoFileMask, mask2 = kNoFileMask2; always interpolating one step behind):
 //   mask:
 //          1/2/4  re-submit effects, GUI, and visual data on draw-only frames
 //             64  interpolate camera matrices (CCameraSystem)
@@ -69,7 +69,7 @@ static FrameFn realFrame = nullptr;      // exe+0x169b90
 static char flagPath[MAX_PATH] = { 0 };
 static UINT32 mask2 = 0;                 // secondary interpolation bitmask (kNoFileMask2)
 static bool on = false;
-static UINT32 mask = 7, leadPercent[3] = { 0, 0, 0 }, slidePercent = 0;
+static UINT32 mask = 7;
 static ULONGLONG flagChecked = 0, told = 0;
 static bool gated = false;               // the iteration before was a tick or a draw-only one
 static INT64 lastStep = 0;               // number of the boundary the last tick went up to
@@ -268,7 +268,7 @@ static bool guiTimed = false;            // the tick's GUI update comes through 
 static double guiTime = 0;               // the game time the GUI has been taken to
 static float guiStep = -1.0f;            // seconds a tick's own GUI update is to see; below 0: the clock's own
 
-// Screen fades on the 60 Hz steps above 60 FPS (fadestep.on). Vehicles (plane, jet ski, land: CVehicleComponent::canUpdate
+// Screen fades on the 60 Hz steps above 60 FPS. Vehicles (plane, jet ski, land: CVehicleComponent::canUpdate
 // exe+0x6f9fd0, gates at 0x6fda9d / 0x556ebd / 0x48dd35) do not move while CGuiManager::isFading (exe+0x142950 -> the fade
 // manager at [gui + 0xa8]). At caps <= 60 the level's 1 s fade-in ends on a step boundary. Above 60 the GUI also updates
 // on draw-only iterations with fractional time (Submit, mask 32768), so the fade could end a step early or late, varying
@@ -366,13 +366,12 @@ static void Submit(BYTE* clock) {
 // ---------------- interpolation timestamp ("where") ----------------
 // Each simulation tick produces a state at its 1/60 s boundary (t = 1), with the prior tick at t = 0.
 // Every rendered frame computes its fractional position `stepPart` in [0, 1] between tick boundaries.
-// With mask bit 2048 and zero lead (always active here), `where[k] = stepPart` in [0, 1]: every rendered frame
+// With mask bit 2048 (always active here), `where[k] = stepPart` in [0, 1]: every rendered frame
 // purely interpolates between the two last computed simulation states (one 1/60 s step behind, no extrapolation).
 static UINT32 serial = 0, placedFor = 0; // loop iterations; the one "where" was worked out for
 enum { kCamera, kModel, kPose };         // interpolation channels: camera, model transforms, skeletal poses
-static float where[3] = { 1.0f, 1.0f, 1.0f }, lead[3] = { 0.0f, 0.0f, 0.0f };
+static float where[3] = { 1.0f, 1.0f, 1.0f };
 static float stepPart = 0.0f;            // fraction of the current 1/60 s step elapsed, 0..1
-static float mix = 1.0f;                 // slide blend factor (1.0 when lead/slide is 0)
 static bool drawingOnly = false;
 // Loads above a 60 cap are held at 60 FPS: each load frame there takes one 1/60 s step (the fixed-step load below), so
 // PresentPacing (dxgi_proxy.cpp) limits those frames to 60 and the loading screen keeps its real speed. Set by every
@@ -620,15 +619,7 @@ static void Place(bool forDraw = true) {                         // (forDraw fal
     double part = (time - stepTime) / kStep;
     if (part < 0.0) part = 0.0;
     stepPart = (float)(part > 1.0 ? 1.0 : part);
-    for (int i = 0; i < 3; i++) {
-        lead[i] = mask & 2048 ? leadPercent[i] / 100.0f : 0.0f;
-        where[i] = mask & 2048 ? (float)(part > 1.0 ? 1.0 : part) + lead[i] : (float)(1.0 + (part > 1.5 ? 1.5 : part));
-    }
-    mix = 1.0f;
-    if ((mask & 2048) && slidePercent && part * 100.0 < (double)slidePercent) {
-        double s = part * 100.0 / (double)slidePercent;
-        mix = (float)(s * s * (3.0 - 2.0 * s));
-    }
+    for (int i = 0; i < 3; i++) where[i] = stepPart;
     if (forDraw) placedFor = serial;
 }
 
@@ -728,17 +719,6 @@ static void BlendAffine(const float* a, const float* b, float t, float* out) {
     }
 }
 
-// One matrix for "where"; with slide, what the tick made the pictures jump by (from the
-// end of the old path to the start of the new one) is added, less and less of it.
-static void BlendSlide(const float* earlier, const float* before, const float* tick, int kind, bool slide, float* out) {
-    BlendAffine(before, tick, where[kind], out);
-    if (!slide) return;
-    float last[16], start[16];
-    BlendAffine(earlier, before, 1.0f + lead[kind], last);
-    BlendAffine(before, tick, lead[kind], start);
-    for (int e = 0; e < 16; e++) out[e] += (last[e] - start[e]) * (1.0f - mix);
-}
-
 // ---------------- camera interpolation (mask 64) and shake separation (mask 2147483648) ----------------
 // CCameraSystem ([exe+0x1a890e0]) stores camera instances in its list (+0x20: count at +0x10, array at +0x20),
 // each holding four 4x4 matrices at +0x180 (view), +0x1c0 (projection), +0x200 (view*proj), +0x240 (inverse).
@@ -754,7 +734,7 @@ static void BlendSlide(const float* earlier, const float* before, const float* t
 // 0xdc3df0 mul, 0xdc1d10 inverse), verifies it reproduces the game's view before subtracting shake, and factors
 // out the shake transform so LayShake can interpolate and apply it cleanly over the blended view.
 struct Camera {
-    BYTE* instance; bool both, three; float earlier[64], before[64], tick[64];
+    BYTE* instance; bool both; float before[64], tick[64];
     float real[64];                     // the tick's own as the game made them (tick: without the shake, if shaken)
     bool shaken, shakenBefore;          // this tick's update shook it; the tick before's did
     float shake[16], shakeBefore[16];   // the view without the shake, times this, is the game's view
@@ -907,7 +887,6 @@ static void KeepCameras() {
             Camera& c = cameras[cameraCount++];
             c.instance = items[i];
             c.both = false;
-            c.three = false;
             memcpy(c.tick, items[i] + 0x180, sizeof(c.tick));
             memcpy(c.real, c.tick, sizeof(c.real));
             c.shaken = c.shakenBefore = false;
@@ -920,7 +899,6 @@ static void KeepCameras() {
             for (int k = 0; k < oldCount; k++) {
                 if (old[k].instance != items[i]) continue;
                 memcpy(c.before, old[k].tick, sizeof(c.before));
-                memcpy(c.earlier, old[k].before, sizeof(c.earlier));
                 c.shakenBefore = old[k].shaken;
                 if (c.shakenBefore) memcpy(c.shakeBefore, old[k].shake, sizeof(c.shakeBefore));
                 c.both = true;
@@ -939,7 +917,6 @@ static void KeepCameras() {
                 for (int k = 0; k < 3; k++) moved = moved || !(fabsf(now[k] - before[k]) <= 400.0f);
                 if (turned || moved) c.both = false;
                 else if (was) cutsByTurn++;
-                c.three = c.both && old[k].both;
             }
         }
     } __except (EXCEPTION_EXECUTE_HANDLER) {
@@ -952,7 +929,7 @@ static void KeepCameras() {
 // using 0xdc5b60/0xdc1dd0) derive camera position by inverting the view matrix's rotation part against its translation.
 // Element-wise blending of the view matrix introduces a small non-orthogonality error that amplifies by distance from
 // the world origin, offsetting camera-relative effects (e.g., collected Wumpa HUD glow). Converting the view to a
-// camera world matrix (ViewWorld), blending rotation via SLERP and position linearly (BlendSlide), converting back,
+// camera world matrix (ViewWorld), blending rotation via SLERP and position linearly (BlendAffine), converting back,
 // and recomputing view*proj and inverse via 0xdc3df0/0xdc1d10 keeps camera-relative VFX aligned.
 static LONG cameraArcs = 0, cameraArcsLeft = 0;
 
@@ -971,24 +948,17 @@ static bool ViewWorld(const float* v, float* w) {   // a view to the camera's ow
     return true;
 }
 
-static bool BlendCamera(const Camera& c, bool slide, float* m) {
+static bool BlendCamera(const Camera& c, float* m) {
     __try {
-        alignas(16) float we[16], wb[16], wt[16], w[16], out[64];
-        if (!ViewWorld(c.before, wb) || !ViewWorld(c.tick, wt) || (slide && !ViewWorld(c.earlier, we))) { cameraArcsLeft++; return false; }
+        alignas(16) float wb[16], wt[16], w[16], out[64];
+        if (!ViewWorld(c.before, wb) || !ViewWorld(c.tick, wt)) { cameraArcsLeft++; return false; }
         bool keep = skinning;
         skinning = false;
-        BlendSlide(slide ? we : wb, wb, wt, kCamera, slide, w);
+        BlendAffine(wb, wt, where[kCamera], w);
         skinning = keep;
         if (!ViewWorld(w, out)) { cameraArcsLeft++; return false; }
-        for (int e = 16; e < 32; e++) {
-            float to = c.before[e] + (c.tick[e] - c.before[e]) * where[kCamera];
-            if (slide) {
-                float last = c.earlier[e] + (c.before[e] - c.earlier[e]) * (1.0f + lead[kCamera]);
-                float start = c.before[e] + (c.tick[e] - c.before[e]) * lead[kCamera];
-                to += (last - start) * (1.0f - mix);
-            }
-            out[e] = to;
-        }
+        for (int e = 16; e < 32; e++)
+            out[e] = c.before[e] + (c.tick[e] - c.before[e]) * where[kCamera];
         ((TimesFn)(Exe::AtZ(base, 0xdc3df0)))(out + 32, out, out + 16);
         if (((InverseFn)(Exe::AtZ(base, 0xdc1d10)))(out + 48, out + 32)) { cameraArcsLeft++; return false; }
         memcpy(m, out, sizeof(out));
@@ -1005,21 +975,13 @@ static void BlendCameras() {
         Camera& c = cameras[i];
         float* m = (float*)(c.instance + 0x180);
         if (!c.both) continue;
-        bool slide = mix < 1.0f && lead[kCamera] > 0.0f && c.three;
-        if ((mask2 & 2147483648u) && BlendCamera(c, slide, m)) {
+        if ((mask2 & 2147483648u) && BlendCamera(c, m)) {
             if (c.shaken || c.shakenBefore) LayShake(c, m);
             blended++;
             continue;
         }
-        for (int e = 0; e < 64; e++) {
-            float to = c.before[e] + (c.tick[e] - c.before[e]) * where[kCamera];
-            if (slide) {
-                float last = c.earlier[e] + (c.before[e] - c.earlier[e]) * (1.0f + lead[kCamera]);
-                float start = c.before[e] + (c.tick[e] - c.before[e]) * lead[kCamera];
-                to += (last - start) * (1.0f - mix);
-            }
-            m[e] = to;
-        }
+        for (int e = 0; e < 64; e++)
+            m[e] = c.before[e] + (c.tick[e] - c.before[e]) * where[kCamera];
         if (c.shaken || c.shakenBefore) LayShake(c, m);
         blended++;
     }
@@ -1145,16 +1107,16 @@ static void CheckLentCameras() {
 // transform to its model via 0x17a420([entity+0xb0], matrix), storing it at [[entity+0xb0]+0x28]+0x30.
 // Skinned model instances also hold model-space blend (+0xa0, count +0xa8) and bone (+0xb0, count +0xb8) matrix
 // arrays updated during simulation. EntityModel snapshots transforms/poses per tick, interpolates them via
-// BlendSlide / WritePose (skipping >100-unit teleports), and restores poses via RestorePoses before the next tick.
+// BlendAffine / WritePose (skipping >100-unit teleports), and restores poses via RestorePoses before the next tick.
 typedef void (*EntityModelFn)(BYTE* entity);
 typedef void (*SetTransformFn)(void* model, const float* matrix);
 struct Model {
-    BYTE* entity; UINT32 tickNumber; bool both, three; float earlier[16], before[16], tick[16];
-    float* pose[3];                 // all matrices of the tick before, of the tick, of two ticks before: blend matrices, then bone matrices
+    BYTE* entity; UINT32 tickNumber; bool both; float before[16], tick[16];
+    float* pose[2];                 // all matrices of the tick before and of the tick: blend matrices, then bone matrices
     int poseCapacity, poseCount;    // matrices
     float* blend; float* bones;     // where they live
     int blendCount, boneCount;
-    bool poseBoth, poseMoves, poseThree, poseMoved;   // poseMoved: it changed in the step before
+    bool poseBoth, poseMoves;
     BYTE* listed;                   // a model that is not an entity's own: the model (see PoseThere)
     float poseStep; int poseCuts;   // the most a bone moved in the step before (below 0: not known), cuts in a row (see PoseCut)
     int turnCutsTold;               // lines of PoseCutRule's quarter turns (6 a model)
@@ -1173,32 +1135,26 @@ static void KeepPose(Model* m, BYTE* instance) {
     if (!blend || blendCount <= 0 || blendCount > 512) { blend = nullptr; blendCount = 0; }
     if (!bones || boneCount <= 0 || boneCount > 512) { bones = nullptr; boneCount = 0; }
     int total = blendCount + boneCount;
-    bool was = m->poseBoth;
     m->poseBoth = false;
-    m->poseThree = false;
-    m->poseMoved = false;
     if (!total) {
         m->poseCount = 0;
         return;
     }
     if (total > m->poseCapacity) {
-        free(m->pose[0]); free(m->pose[1]); free(m->pose[2]);
+        free(m->pose[0]); free(m->pose[1]);
         m->pose[0] = (float*)malloc((size_t)total * 64);
         m->pose[1] = (float*)malloc((size_t)total * 64);
-        m->pose[2] = (float*)malloc((size_t)total * 64);
-        m->poseCapacity = m->pose[0] && m->pose[1] && m->pose[2] ? total : 0;
+        m->poseCapacity = m->pose[0] && m->pose[1] ? total : 0;
         m->poseCount = 0;
         if (!m->poseCapacity) return;
     }
     bool same = m->both && m->poseCount == total && m->blend == blend && m->bones == bones && m->blendCount == blendCount;
-    float* oldest = m->pose[2]; m->pose[2] = m->pose[0]; m->pose[0] = m->pose[1]; m->pose[1] = oldest;
+    float* prev = m->pose[0]; m->pose[0] = m->pose[1]; m->pose[1] = prev;
     if (blendCount) memcpy(m->pose[1], blend, (size_t)blendCount * 64);
     if (boneCount) memcpy(m->pose[1] + blendCount * 16, bones, (size_t)boneCount * 64);
     m->blend = blend; m->bones = bones; m->blendCount = blendCount; m->boneCount = boneCount; m->poseCount = total;
     m->poseBoth = same;
     m->poseMoves = same && memcmp(m->pose[0], m->pose[1], (size_t)total * 64) != 0;
-    m->poseThree = same && was;
-    m->poseMoved = m->poseThree && memcmp(m->pose[2], m->pose[0], (size_t)total * 64) != 0;
 }
 
 // Skip blending individual skin/bone matrices that scale-hide or rotate >90 deg in a single tick (mask2 bit 9).
@@ -1236,21 +1192,19 @@ static bool TickOwn(const float* a, const float* b) {
 }
 
 static void WritePose(Model* m, bool putBack = true) {
-    const float* e = m->pose[2];
     const float* a = m->pose[0];
     const float* b = m->pose[1];
-    bool slide = mix < 1.0f && lead[kPose] > 0.0f && m->poseThree;
     bool parts = (mask2 & 512) != 0;
     skinning = true;
     for (int i = 0; i < m->blendCount; i++) {
         if (parts && TickOwn(a + i * 16, b + i * 16)) memcpy(m->blend + i * 16, b + i * 16, 64);
-        else BlendSlide(e + i * 16, a + i * 16, b + i * 16, kPose, slide, m->blend + i * 16);
+        else BlendAffine(a + i * 16, b + i * 16, where[kPose], m->blend + i * 16);
     }
     skinning = false;
-    e += m->blendCount * 16; a += m->blendCount * 16; b += m->blendCount * 16;
+    a += m->blendCount * 16; b += m->blendCount * 16;
     for (int i = 0; i < m->boneCount; i++) {
         if (parts && TickOwn(a + i * 16, b + i * 16)) memcpy(m->bones + i * 16, b + i * 16, 64);
-        else BlendSlide(e + i * 16, a + i * 16, b + i * 16, kPose, slide, m->bones + i * 16);
+        else BlendAffine(a + i * 16, b + i * 16, where[kPose], m->bones + i * 16);
     }
     if (!putBack) return;                                   // (a piece of a crate: see DebrisSkinned)
     bool listed = false;
@@ -1471,11 +1425,11 @@ static void KeepLoosePoses() {
 
 // A picture, after Place: those bones at the picture's moment.
 static void WriteLoosePoses() {
-    if (poseTick != tickNumber || !poseCount || (where[kPose] == 1.0f && mix == 1.0f)) return;
+    if (poseTick != tickNumber || !poseCount || where[kPose] == 1.0f) return;
     __try {
         for (int i = 0; i < poseCount; i++) {
             Model* m = poseList[i];
-            if (!(m->poseMoves || (slidePercent && m->poseMoved))) continue;
+            if (!m->poseMoves) continue;
             if (drawingOnly && !PoseThere(m)) { loosePosesGone++; continue; }
             WritePose(m);
             loosePosed++;
@@ -1506,32 +1460,23 @@ static void EntityModel(BYTE* entity) {
         Model* m = ModelSlot(entity);
         if (!m) return;
         if (!drawingOnly && m->tickNumber != tickNumber) {
-            bool was = m->both;
             m->both = m->tickNumber + 1 == tickNumber;
-            m->three = m->both && was;
-            if (m->three) memcpy(m->earlier, m->before, sizeof(m->earlier));
             if (m->both) memcpy(m->before, m->tick, sizeof(m->before));
             memcpy(m->tick, instance + 0x30, sizeof(m->tick));
             m->tickNumber = tickNumber;
             modelsKept++;
             if (mask & 1024) { KeepPose(m, instance); PoseCutRule(m, false); } else m->poseBoth = false;
         }
-        if (!m->both || m->tickNumber != tickNumber || (where[kModel] == 1.0f && where[kPose] == 1.0f && mix == 1.0f)) return;
-        // (a pose that moved in the step before and stands now is written too, also after
-        // the slide: the bones are not put back by the game between two pictures)
-        if ((mask & 1024) && m->poseBoth && (m->poseMoves || (slidePercent && m->poseMoved))) WritePose(m);
+        if (!m->both || m->tickNumber != tickNumber || (where[kModel] == 1.0f && where[kPose] == 1.0f)) return;
+        if ((mask & 1024) && m->poseBoth && m->poseMoves) WritePose(m);
         if (!(mask & 512)) return;
-        bool still = memcmp(m->before, m->tick, sizeof(m->tick)) == 0;
-        bool slide = mix < 1.0f && lead[kModel] > 0.0f && m->three && !(still && memcmp(m->earlier, m->before, sizeof(m->before)) == 0);
-        if (!slide && still) return;
+        if (memcmp(m->before, m->tick, sizeof(m->tick)) == 0) return;
         int at = m->tick[3] == 0.0f && m->tick[7] == 0.0f && m->tick[11] == 0.0f ? 12 : 3, step = at == 12 ? 1 : 4;
         for (int k = 0; k < 3; k++) {
             if (fabsf(m->tick[at + k * step] - m->before[at + k * step]) > 100.0f) return;
-            if (slide && fabsf(m->before[at + k * step] - m->earlier[at + k * step]) > 100.0f) slide = false;
         }
-        if (!slide && still) return;
         float moved[16];
-        BlendSlide(m->earlier, m->before, m->tick, kModel, slide, moved);
+        BlendAffine(m->before, m->tick, where[kModel], moved);
         ((SetTransformFn)(Exe::AtZ(base, 0x17a420)))(model, moved);
         modelsMoved++;
     } __except (EXCEPTION_EXECUTE_HANDLER) {
@@ -1598,7 +1543,7 @@ static void DebrisModel(BYTE* model, const float* matrix) {
     if (!drawingOnly) {
         double part = (tickEntry - stepTime) / kStep;
         if (part < 0.0) part = 0.0;
-        at_ = mask & 2048 ? (float)(part > 1.0 ? 1.0 : part) + leadPercent[kModel] / 100.0f : (float)(1.0 + (part > 1.5 ? 1.5 : part));
+        at_ = (float)(part > 1.0 ? 1.0 : part);
     }
     float moved[16];
     BlendAffine(p->before, p->tick, at_, moved);
@@ -1702,8 +1647,8 @@ static bool BoltKeep(void* point, float* matrix, bool result) {
         b->bornTick = b->standTick = 0;
     }
     // Late-updated bolt points (mask2 bit 17): bolts whose point updates after VFX phase 1 would expose S(n) on
-    // draw-only frames before the next tick sees it. Capture first-seen draw-only state for newly spawned bolts,
-    // hold unblended bolts at their tick snapshot between ticks, and ramp smoothly out of standTick in BoltBlend.
+    // draw-only frames before the next tick sees it. Capture first-seen draw-only state for newly spawned bolts and
+    // hold unblended bolts at their tick snapshot between ticks.
     if (drawingOnly && (mask2 & 131072) && b->tickNumber != tickNumber) {
         b->tickNumber = tickNumber;
         b->both = false;
@@ -1905,12 +1850,7 @@ static bool BoltBlend(Bolt* b, float* matrix, bool result) {
     if (!drawingOnly) {                                     // (the tick's own picture is not placed yet: as Place will, with mask 33554432)
         double part = (tickEntry - stepTime) / kStep;
         if (part < 0.0) part = 0.0;
-        moment = mask & 2048 ? (float)(part > 1.0 ? 1.0 : part) + leadPercent[kModel] / 100.0f : (float)(1.0 + (part > 1.5 ? 1.5 : part));
-    }
-    if ((mask2 & 131072) && b->standTick && b->standTick + 1 == tickNumber) {   // (drawn as it stood a tick ago: see BoltMatrix)
-        float ahead = mask & 2048 ? leadPercent[kModel] / 100.0f : 1.0f;    // (the moment at the step's start)
-        float part = moment - ahead;
-        moment = (part > 0.0f ? part : 0.0f) * (1.0f + ahead);  // from "before" at its start to the next tick's own start
+        moment = (float)(part > 1.0 ? 1.0 : part);
     }
     float moved[16];
     BlendAffine(b->before, b->tick, moment, moved);
@@ -1974,7 +1914,7 @@ static void ShapeMatrix(void* transform, float* matrix) {
         if (!drawingOnly) {                                 // (the tick's own picture is not placed yet: as Place will, with mask 33554432)
             double part = (tickEntry - stepTime) / kStep;
             if (part < 0.0) part = 0.0;
-            moment = mask & 2048 ? (float)(part > 1.0 ? 1.0 : part) + leadPercent[kModel] / 100.0f : (float)(1.0 + (part > 1.5 ? 1.5 : part));
+            moment = (float)(part > 1.0 ? 1.0 : part);
         }
         float moved[16];
         BlendAffine(s->before, s->tick, moment, moved);
@@ -1998,7 +1938,6 @@ static void DebrisSkinned(BYTE* model) {
         if (drawingOnly) skinnedInBetween++; else skinnedAtTicks++;
         if (!drawingOnly && m->tickNumber != tickNumber) {
             m->both = m->tickNumber + 1 == tickNumber;
-            m->three = false;
             m->tickNumber = tickNumber;
             KeepPose(m, instance);
             if (skinnedTold < 3) {
@@ -2016,9 +1955,7 @@ static void DebrisSkinned(BYTE* model) {
         if (!drawingOnly) {                                 // (the tick's own picture is not placed yet: as Place will, with mask 33554432)
             double part = (tickEntry - stepTime) / kStep;
             if (part < 0.0) part = 0.0;
-            lead[kPose] = mask & 2048 ? leadPercent[kPose] / 100.0f : 0.0f;
-            where[kPose] = mask & 2048 ? (float)(part > 1.0 ? 1.0 : part) + lead[kPose] : (float)(1.0 + (part > 1.5 ? 1.5 : part));
-            mix = 1.0f;
+            where[kPose] = (float)(part > 1.0 ? 1.0 : part);
         }
         WritePose(m, false);
         skinnedWritten++;
@@ -2643,9 +2580,9 @@ static void Install() {
                 VirtualProtect(requestAt, 5, old, &discarded);
                 FlushInstructionCache(GetCurrentProcess(), requestAt, 5);
             }
-            Log("sim tick: the bones of animated models that are not an entity's own can be drawn for the moment of each picture (simtick2.txt, 128)");
+            Log("sim tick: the bones of animated models that are not an entity's own can be drawn for the moment of each picture (mask2 128)");
         } else {
-            Log("sim tick: animation request guard failed (simtick2.txt's 128 leaves those models' bones standing between ticks)");
+            Log("sim tick: animation request guard failed (mask2 128 leaves those models' bones standing between ticks)");
         }
     } else if (Exe::xbox) {
         static const UINT32 xReqSites[5] = { 0x1622b4, 0x6d3f41, 0x6d3f6c, 0x6d3f80, 0x6d406f };
@@ -2670,9 +2607,9 @@ static void Install() {
                 VirtualProtect(requestAt, 5, old, &discarded);
                 FlushInstructionCache(GetCurrentProcess(), requestAt, 5);
             }
-            Log("sim tick: the bones of animated models that are not an entity's own can be drawn for the moment of each picture (simtick2.txt, 128)");
+            Log("sim tick: the bones of animated models that are not an entity's own can be drawn for the moment of each picture (mask2 128)");
         } else {
-            Log("sim tick: animation request guard failed (simtick2.txt's 128 leaves those models' bones standing between ticks)");
+            Log("sim tick: animation request guard failed (mask2 128 leaves those models' bones standing between ticks)");
         }
     }
     //   16a1fc: mov rax,[rcx] | 16a1ff: call [rax+0xb0] (the gameplay block's CGuiManager::update, rcx = the manager)
@@ -2723,9 +2660,9 @@ static void Install() {
             *(INT32*)(fadeSite + 1) = (INT32)fadeDistance;
             VirtualProtect(fadeSite, 5, old, &discarded);
             FlushInstructionCache(GetCurrentProcess(), fadeSite, 5);
-            Log("sim tick: the screen fades move on the game's steps above 60 (fadestep.on: the vehicles' start)");
+            Log("sim tick: the screen fades move on the game's steps above 60 (vehicles' start)");
         } else {
-            Log("sim tick: fade guard failed (fadestep.on does nothing)");
+            Log("sim tick: fade guard failed (screen fades stay per-frame above 60)");
         }
     }
     //   aa562f: call ab1670 (the effects' update: the timed emitters of this phase)
@@ -2762,9 +2699,9 @@ static void Install() {
         *(INT32*)(instanceSite + 1) = (INT32)instanceDistance;
         VirtualProtect(instanceSite, 5, old, &discarded);
         FlushInstructionCache(GetCurrentProcess(), instanceSite, 5);
-        Log("sim tick: a new effect's first update can be a whole step (simtick2.txt, 32)");
+        Log("sim tick: a new effect's first update can be a whole step (mask2 32)");
     } else {
-        Log("sim tick: effect instance guard failed (simtick2.txt's 32 does nothing)");
+        Log("sim tick: effect instance guard failed (mask2 32 does nothing)");
     }
     //   30f0f3: call 17a420 (CVfxDrawDebrisOperator's update: a piece's matrix to its model)
     BYTE* debrisSite = Exe::AtZ(base, 0x30f0f3);
@@ -2813,9 +2750,9 @@ static void Install() {
         *(INT32*)(takeSite + 1) = (INT32)takeDistance;
         VirtualProtect(takeSite, 5, old, &discarded);
         FlushInstructionCache(GetCurrentProcess(), takeSite, 5);
-        Log("sim tick: a bolt of its own matrix can be placed for the moment of each picture (simtick2.txt, 65536)");
+        Log("sim tick: a bolt of its own matrix can be placed for the moment of each picture (mask2 65536)");
     } else {
-        Log("sim tick: own-bolt guard failed (simtick2.txt's 65536 does nothing)");
+        Log("sim tick: own-bolt guard failed (mask2 65536 does nothing)");
     }
     //   329faa, 32a48f, 32a19d: call aafbd0 (the ground's, the water vehicle's, the land vehicle's bolt: the place taken)
     {
@@ -2838,8 +2775,8 @@ static void Install() {
             FlushInstructionCache(GetCurrentProcess(), site, 5);
             done++;
         }
-        if (done == 3) Log("sim tick: the ground's, the water vehicle's and the land vehicle's bolts can be placed for the moment of each picture (simtick2.txt, 2048)");
-        else Log("sim tick: vehicle bolt guard: %d of 3 sites (simtick2.txt's 2048 does that much)", done);
+        if (done == 3) Log("sim tick: the ground's, the water vehicle's and the land vehicle's bolts can be placed for the moment of each picture (mask2 2048)");
+        else Log("sim tick: vehicle bolt guard: %d of 3 sites (mask2 2048 covers those)", done);
     }
     //   30eec3: call 11e850 (the same update, a skinned piece model: its bones from the physics bodies)
     BYTE* skinnedSite = Exe::AtZ(base, 0x30eec3);
@@ -2916,7 +2853,7 @@ static void Install() {
         *(INT32*)(shakeSite + 1) = (INT32)shakeDistance;
         VirtualProtect(shakeSite, 5, old, &discarded);
         FlushInstructionCache(GetCurrentProcess(), shakeSite, 5);
-        Log("sim tick: a camera shake can be kept out of the camera's guess (mask 2147483648)");
+        Log("sim tick: a camera shake can be kept out of the camera's blend (mask 2147483648)");
     } else if (Exe::xbox) {
         static const BYTE xExpectedShake[17] = { 0x49,0x8d,0x56,0x20, 0x4d,0x03,0xef, 0x4c,0x8b,0xce, 0x49,0x8b,0xcd, 0x41,0x0f,0x28,0xd0 };
         UINT32 xSetupRva = Exe::Rva(0x37781b), xFnRva = Exe::Rva(0x377090);
@@ -2933,7 +2870,7 @@ static void Install() {
             *(INT32*)(xCall + 1) = (INT32)xDist;
             VirtualProtect(xCall, 5, old, &discarded);
             FlushInstructionCache(GetCurrentProcess(), xCall, 5);
-            Log("sim tick: a camera shake can be kept out of the camera's guess (mask 2147483648)");
+            Log("sim tick: a camera shake can be kept out of the camera's blend (mask 2147483648)");
         } else {
             Log("sim tick: camera shake guard failed (mask 2147483648 does nothing)");
         }
@@ -2956,9 +2893,9 @@ static void Install() {
         *(INT32*)(waveSite + 1) = (INT32)waveDistance;
         VirtualProtect(waveSite, 5, old, &discarded);
         FlushInstructionCache(GetCurrentProcess(), waveSite, 5);
-        Log("sim tick: the waves of the sea can be taken on for the moment of each picture (simtick2.txt, 1)");
+        Log("sim tick: the waves of the sea can be taken on for the moment of each picture (mask2 1)");
     } else {
-        Log("sim tick: wave pool guard failed (simtick2.txt's 1 does nothing)");
+        Log("sim tick: wave pool guard failed (mask2 1 does nothing)");
     }
     //   1ac409: call aae950 (CBoxLight's update: its texture sheet moved on by the clock's game dt)
     BYTE* sheetSite = Exe::AtZ(base, 0x1ac409);
@@ -2973,9 +2910,9 @@ static void Install() {
         *(INT32*)(sheetSite + 1) = (INT32)sheetDistance;
         VirtualProtect(sheetSite, 5, old, &discarded);
         FlushInstructionCache(GetCurrentProcess(), sheetSite, 5);
-        Log("sim tick: the box lights' texture sheets can run on each picture's own time (simtick2.txt, 8192)");
+        Log("sim tick: the box lights' texture sheets can run on each picture's own time (mask2 8192)");
     } else {
-        Log("sim tick: box light sheet guard failed (simtick2.txt's 8192 does nothing)");
+        Log("sim tick: box light sheet guard failed (mask2 8192 does nothing)");
     }
     //   igSceneRenderPass's vtable (exe+0x1677700), +0xc8: afcc90; igFullScreenRenderPass's (exe+0x167a480), +0xc8: afc7e0
     UINT64* sceneSlot = (UINT64*)Exe::AtZ(base, 0x16777c8);
@@ -2990,9 +2927,9 @@ static void Install() {
             *fullScreenSlot = (UINT64)&FullScreenPassList;
             VirtualProtect(fullScreenSlot, 8, old, &discarded);
         }
-        Log("sim tick: the water's passes can be left out of the pictures between ticks (simtick2.txt, 16384)");
+        Log("sim tick: the water's passes can be left out of the pictures between ticks (mask2 16384)");
     } else {
-        Log("sim tick: render pass guard failed (simtick2.txt's 16384 does nothing)");
+        Log("sim tick: render pass guard failed (mask2 16384 does nothing)");
     }
     //   16a3ca: call 30e5d0 (the frame's own draw stage 0; checked with the stages above)
     BYTE* stageSite = Exe::AtZ(base, 0x16a3ca);
@@ -3053,9 +2990,9 @@ static void Install() {
         }
         modelDtValue = value;
         modelDtUse = flag;
-        Log("sim tick: an effect's model's own time can follow what each picture's stage 0 saw (simtick2.txt, 256)");
+        Log("sim tick: an effect's model's own time can follow what each picture's stage 0 saw (mask2 256)");
     } else {
-        Log("sim tick: model time guard failed (simtick2.txt's 256 does nothing)");
+        Log("sim tick: model time guard failed (mask2 256 does nothing)");
     }
     // The gameplay block's own effect calls: 16a0b2 call 316b50 | 16a0c5 call 30e930 | 16a290 call 30e930.
     static const UINT32 effectSites[3][2] = { { 0x16a0b2, 0x316b50 }, { 0x16a0c5, 0x30e930 }, { 0x16a290, 0x30e930 } };

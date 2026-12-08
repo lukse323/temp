@@ -33,22 +33,9 @@ static unsigned long long Fnv64(const unsigned char* p, size_t n) {
 }
 
 static bool WriteAtomic(const char* path, const unsigned char* data, size_t size, char* why, size_t whySize) {
-    char tmp[MAX_PATH];
-    sprintf_s(tmp, "%s.tmp", path);
-    FILE* f = nullptr;
-    bool ok = fopen_s(&f, tmp, "wb") == 0 && f && fwrite(data, 1, size, f) == size;
-    if (f) fclose(f);
-    if (!ok) {
-        DeleteFileA(tmp);
-        sprintf_s(why, whySize, "could not write %s", tmp);
-        return false;
-    }
-    if (!MoveFileExA(tmp, path, MOVEFILE_REPLACE_EXISTING)) {
-        DeleteFileA(tmp);
-        sprintf_s(why, whySize, "could not rename %s", path);
-        return false;
-    }
-    return true;
+    if (FixWriteWhole(path, data, size)) return true;  // (a .tmp of this process, then moved over the file)
+    sprintf_s(why, whySize, "could not write %s", path);
+    return false;
 }
 
 static double ElapsedMs(LARGE_INTEGER t0) {
@@ -73,7 +60,10 @@ static bool MakeHudFromPak(const wchar_t* archivesDir, const char* outDir, const
     LARGE_INTEGER t0;
     QueryPerformanceCounter(&t0);
     wchar_t pakPath[MAX_PATH];
-    swprintf_s(pakPath, L"%s\\%s", archivesDir, s.pak);
+    if (_snwprintf_s(pakPath, _TRUNCATE, L"%s\\%s", archivesDir, s.pak) < 0) {   // (a game folder path too long)
+        sprintf_s(why, whySize, "the archive's path is too long");
+        return false;
+    }
     IgaPak::Pak pak;
     if (!IgaPak::Open(pakPath, pak, why, whySize)) return false;
     const size_t mip0Bytes = (size_t)(s.pw / 4) * (s.ph / 4) * 16;
@@ -101,7 +91,10 @@ static bool MakeCausticFromPak(const wchar_t* archivesDir, const char* outDir, b
     LARGE_INTEGER t0;
     QueryPerformanceCounter(&t0);
     wchar_t pakPath[MAX_PATH];
-    swprintf_s(pakPath, L"%s\\%s", archivesDir, kCausticPak);
+    if (_snwprintf_s(pakPath, _TRUNCATE, L"%s\\%s", archivesDir, kCausticPak) < 0) {   // (a game folder path too long)
+        sprintf_s(why, whySize, "the archive's path is too long");
+        return false;
+    }
     IgaPak::Pak pak;
     if (!IgaPak::Open(pakPath, pak, why, whySize)) return false;
     const size_t mip0Bytes = (size_t)(2048 / 4) * (1024 / 4) * 8;
@@ -131,7 +124,6 @@ static bool MakeCausticFromPak(const wchar_t* archivesDir, const char* outDir, b
     return ok;
 }
 
-#ifndef SHEET_LAUNCH_STANDALONE
 static volatile LONG started = 0;
 
 static DWORD WINAPI Worker(LPVOID) {
@@ -139,14 +131,15 @@ static DWORD WINAPI Worker(LPVOID) {
     wchar_t archivesDir[MAX_PATH] = L"";
     DWORD n = GetModuleFileNameW(nullptr, archivesDir, MAX_PATH);
     wchar_t* slash = n && n < MAX_PATH ? wcsrchr(archivesDir, L'\\') : nullptr;
-    if (slash) { slash[1] = 0; wcscat_s(archivesDir, L"archives"); }
+    if (slash && wcslen(archivesDir) + 9 < MAX_PATH) { slash[1] = 0; wcscat_s(archivesDir, L"archives"); }
+    else archivesDir[0] = 0;                            // (no folder: the archives are not found, the sheets fall back)
 
     char outDir[MAX_PATH] = "";
     strcpy_s(outDir, g_logPath);
     char* aSlash = strrchr(outDir, '\\');
     if (aSlash) *(aSlash + 1) = 0;
     strcat_s(outDir, SHEET_DIR);
-    if (SHEET_DIR[0]) CreateDirectoryA(outDir, nullptr);
+    if (SHEET_DIR[0]) FixMakeFolder(outDir);
 
     if (HudSheets::usable) {
         for (int s = 0; s < 2; s++) {
@@ -196,6 +189,5 @@ static void Start() {
         Log("sheet launch: no thread, falling back to in-level generation");
     }
 }
-#endif
 
 }  // namespace SheetLaunch

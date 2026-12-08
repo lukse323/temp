@@ -1,4 +1,4 @@
-// ---------------- Graphics Options menu: Show FPS, FPS Counter (menurows.on) ----------------
+// ---------------- Graphics Options menu: Show FPS, FPS Counter ----------------
 // Adds two rows right after Max FPS in ui/GraphicsOptionsMenu.igz by hooking the screen's native igGuiList
 // populator (exe+81d170) and converter (exe+80a0f0), plus one small supporting detour:
 //   - exe+80bb00 (GetOptionDetails): description text for keys 102..103.
@@ -26,9 +26,8 @@ static const char* const kCornerDisplay[2] = { "Left", "Right" };
 static BYTE* base = nullptr;
 static bool active = false;
 
-// Live behavior pointers (nulled immediately by CustomOnDestroy at vtable+0x38 when the menu closes)
+// Live behavior pointer (nulled immediately by CustomOnDestroy at vtable+0x38 when the menu closes)
 static BYTE* g_fpsCounterBeh = nullptr;
-static BYTE* g_showFpsBeh = nullptr;
 static LONG g_displayedCorner = -1;
 
 static void* g_customVtable[kVtableSlotsMax] = {};
@@ -162,7 +161,6 @@ static BYTE __fastcall CustomStepLeft(BYTE* beh, BYTE*) {
 
 static void __fastcall CustomOnDestroy(BYTE* beh) {
     if (beh == g_fpsCounterBeh) { g_fpsCounterBeh = nullptr; g_displayedCorner = -1; }
-    if (beh == g_showFpsBeh) g_showFpsBeh = nullptr;
 }
 
 static void InsertCustomListItems(BYTE* populator, BYTE* itemList) {
@@ -262,7 +260,6 @@ static void ConvertCustomRow(BYTE* item, BYTE* placeable, int key) {
     *(BYTE*)(baseOpt + 0xd0) = 1;
 
     if (key == kKeyFpsCounter) g_fpsCounterBeh = beh;
-    else if (key == kKeyShowFps) g_showFpsBeh = beh;
 
     fnReleaseObj(beh);
 }

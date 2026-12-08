@@ -36,7 +36,7 @@ static void Note(HANDLE h, const char* how) {
     LONG slot = InterlockedIncrement(&nextSlot) - 1;
     handles[slot & 7] = h;
     if (InterlockedIncrement(&opened) <= 8) Log("network pool: MemoryConfiguration.igz opened (%s, handle %p)", how, h);
-    HavokThreads::Patch("MemoryConfiguration.igz opened");   // (havokst.on: before the first map load)
+    HavokThreads::Patch("MemoryConfiguration.igz opened");   // (before the first map load)
 }
 
 static bool Watched(HANDLE h) {
@@ -62,28 +62,36 @@ static HANDLE WINAPI CreateA(LPCSTR path, DWORD access, DWORD share, LPSECURITY_
 }
 
 // The read [start, start + n) of the file in buffer: the new value put in when the checked bytes are all in it and match.
-static void Patch(BYTE* buffer, ULONGLONG start, ULONGLONG n) {
+// True once the checked bytes were in a read (patched or not): the file needs no more watching.
+static bool Patch(BYTE* buffer, ULONGLONG start, ULONGLONG n) {
     if (start > kFirst || start + n < kEnd) {
         if (InterlockedIncrement(&told) <= 8)
             Log("network pool: a read of MemoryConfiguration.igz (bytes %llu .. %llu) does not hold bytes %llu .. %llu: left as it is",
                 start, start + n, kFirst, kEnd);
-        return;
+        return false;
     }
-    ULONGLONG v[7];
+    ULONGLONG v[6];                                     // (the bytes [kFirst, kEnd): kBefore's five values, then MP_NETWORK)
     memcpy(v, buffer + (kFirst - start), sizeof(v));
     if (v[5] == kNew) {
         Log("network pool: MemoryConfiguration.igz already gives MP_NETWORK %llu KiB: left as it is", v[5]);
-        return;
+        return true;
     }
     if (memcmp(v, kBefore, sizeof(kBefore)) != 0 || v[5] != kOld) {
         Log("network pool: MemoryConfiguration.igz is not the known file (values at %llu: %llu %llu %llu %llu %llu, %llu): left as it is",
             kFirst, v[0], v[1], v[2], v[3], v[4], v[5]);
-        return;
+        return true;
     }
     memcpy(buffer + (kOffset - start), &kNew, sizeof(kNew));
     LONG k = InterlockedIncrement(&patched);
     Log("network pool: MP_NETWORK %llu KiB -> %llu KiB in the bytes the game read (read %ld, file bytes %llu .. %llu)",
         kOld, kNew, k, start, start + n);
+    return true;
+}
+
+// The handle no longer watched. (Windows gives a closed handle's number to the next object opened, so a handle kept in
+// the list after its file is closed would send another file's or pipe's reads through Read.)
+static void Unwatch(HANDLE h) {
+    for (int i = 0; i < 8; i++) InterlockedCompareExchangePointer((PVOID volatile*)&handles[i], nullptr, h);
 }
 
 static BOOL WINAPI Read(HANDLE h, LPVOID buffer, DWORD size, LPDWORD done, LPOVERLAPPED ov) {
@@ -106,7 +114,8 @@ static BOOL WINAPI Read(HANDLE h, LPVOID buffer, DWORD size, LPDWORD done, LPOVE
         else Log("network pool: an overlapped read of MemoryConfiguration.igz did not finish (status %llx): left as it is",
                  (ULONGLONG)ov->Internal);
     }
-    if (n && buffer) Patch((BYTE*)buffer, start, n);
+    if (n && buffer && Patch((BYTE*)buffer, start, n)) Unwatch(h);    // (decided: patched, or not the known file)
+    else if (ok && n == 0) Unwatch(h);                                  // (the end of the file without the checked bytes)
     SetLastError(error);
     return ok;
 }

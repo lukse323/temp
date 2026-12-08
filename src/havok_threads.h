@@ -1,4 +1,4 @@
-// ---------------- Havok physics on one thread (havokst.on) ----------------
+// ---------------- Havok physics on one thread ----------------
 // The physics world is created at every map load (exe+0x161be0, its hknpWorldCinfo at [rbp-0x70]) with simulationType 1
 // (exe+0x161ccc: mov byte [rbp-0x20], 1) = the multithreaded simulation: a 16-cell dynamic space splitter and the cells'
 // jobs on Havok's worker threads. Their completion order varies per launch, and with it the order of floating-point sums
@@ -11,17 +11,6 @@
 namespace HavokThreads {
 
 static volatile LONG done = 0;
-// A logging wrapper for the Havok thread pool's setup (exe+0x1619d0, hkCpuThreadPoolCinfo with m_numThreads 3).
-// This build never installs it: the pool keeps the game's own worker count.
-typedef void(__fastcall* InitFn)(BYTE*);
-static InitFn realInit = nullptr;
-static int want = -1;
-
-static void __fastcall Init(BYTE* self) {
-    Log("havok threads: the physics setup runs now (the pool gets %d worker thread(s))", want);
-    realInit(self);
-    Log("havok threads: the physics setup returned");
-}
 
 static void PatchSingleThreaded(BYTE* base, const char* from) {
     char flag[MAX_PATH];

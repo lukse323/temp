@@ -24,7 +24,7 @@ namespace CausticSheet {
 static const char* kName = "causticambient32";
 static const UINT kTimes = 16, kGrid = 16;          // 16 x 16 patches: 16 new pictures per game picture
 
-struct Light { BYTE* light; const char* cookie; ULONGLONG seen; bool caustic, scaled; };
+struct Light { BYTE* light; const char* cookie; bool caustic, scaled; };
 struct FrameRec { BYTE* frame; float oldRate; BYTE oldRows, oldCols, oldRange; UINT32 oldFirst, oldLast; };
 struct ImageRec { BYTE* image; BYTE* record; ID3D11Texture2D* texture; ID3D11ShaderResourceView* view; ULONG viewRefs; bool swapped; };
 enum State { kIdle, kScanning, kReady, kApplied, kUndo, kLost };
@@ -175,14 +175,16 @@ static bool SwapIn() {
         if (!Record(images[i], false)) { Log("caustic sheet: image %d no longer holds the texture the scan saw: scan again", i); return false; }
     for (int i = 0; i < imageCount; i++) {
         BYTE* r = images[i].record;
-        __try {
+        sheetTexture->AddRef();                     // the record's count on what it holds, taken before it holds them; the
+        sheetView->AddRef();                        // record's count on the originals is the fix's now (released at the
+        __try {                                     // swap back or the unload)
             *(void**)r = sheetTexture;
             *(void**)(r + 0x10) = sheetView;
         } __except (EXCEPTION_EXECUTE_HANDLER) {
+            sheetTexture->Release();
+            sheetView->Release();
             continue;
         }
-        sheetTexture->AddRef();                     // the record's count on what it holds; the record's count on the
-        sheetView->AddRef();                        // originals is the fix's now (released at the swap back or the unload)
         images[i].swapped = true;
     }
     sheetRefs = Refs(sheetView);
@@ -247,7 +249,6 @@ static void OnLight(BYTE* frame, BYTE* instance) {
         e->scaled = false;
     }
     if (!e || !e->caustic) { ReleaseSRWLockExclusive(&lock); return; }
-    e->seen = now;
     lastCaustic = now;
     if (state == kReady && wanted) state = SwapIn() ? kApplied : kIdle;
     else if (state == kApplied && !wanted) { SwapOut(); state = kUndo; }
@@ -306,7 +307,7 @@ static void ScanRegion(BYTE* start, SIZE_T size) {
 
 // The render thread (OnPresent): the original's level 0 as stored (DXT1 blocks).
 static void ReadPixels() {
-    if (!InterlockedExchange(&pixelsWanted, 0) || !device) return;
+    if (!device || !InterlockedExchange(&pixelsWanted, 0)) return;     // (asked: always answered with SetEvent below)
     ID3D11Texture2D* original = found.count ? found.images[0].texture : nullptr;      // (held by the fix: alive)
     if (original) {
         D3D11_TEXTURE2D_DESC d;
@@ -343,19 +344,20 @@ static bool Create(const BYTE* dds, UINT levels, const size_t* levelAt, UINT w, 
     d.SampleDesc.Count = 1; d.Usage = D3D11_USAGE_IMMUTABLE; d.BindFlags = D3D11_BIND_SHADER_RESOURCE;
     ID3D11Texture2D* t = nullptr;
     ID3D11ShaderResourceView* v = nullptr;
-    if (FAILED(device->CreateTexture2D(&d, parts, &t))) return false;
-    if (FAILED(device->CreateShaderResourceView(t, nullptr, &v))) { t->Release(); return false; }
+    if (!HudSheets::MakeOnRender(device, d, parts, &t, &v)) return false;   // (made on the render thread)
+    AcquireSRWLockExclusive(&lock);                 // (the hook and Frame read these under the lock)
     if (sheetView) sheetView->Release();            // (an earlier sheet: a record that still holds it keeps it alive)
     if (sheetTexture) sheetTexture->Release();
     sheetTexture = t;
     sheetView = v;
     sheetFormat = format;
+    ReleaseSRWLockExclusive(&lock);
     return true;
 }
 
 static BYTE* ReadWhole(const char* path, long* size) {
-    FILE* f = nullptr;
-    if (fopen_s(&f, path, "rb") != 0 || !f) return nullptr;
+    FILE* f = FixOpen(path, L"rb");
+    if (!f) return nullptr;
     fseek(f, 0, SEEK_END);
     *size = ftell(f);
     fseek(f, 0, SEEK_SET);
@@ -394,10 +396,7 @@ static bool Make(const char* out, DXGI_FORMAT format) {
                                        format == DXGI_FORMAT_BC7_UNORM_SRGB ? 99u : 98u, &total, &levels, levelAt, &W, &H, why);
     if (!dds) { Log("caustic sheet: not made: %s", why); return false; }
     bool done = Create(dds, levels, levelAt, W, H, format);
-    FILE* w = nullptr;
-    bool written = done && fopen_s(&w, out, "wb") == 0 && w && fwrite(dds, 1, total, w) == total;
-    if (w) fclose(w);
-    if (done && !written) DeleteFileA(out);
+    bool written = done && FixWriteWhole(out, dds, total);
     free(dds);
     Log("caustic sheet: MADE from the game's texture in %llu ms: %u x %u, %u levels, %s; %s", GetTickCount64() - began,
         W, H, levels, done ? "in use" : "NOT made", written ? out : "not written to disk");
@@ -420,7 +419,8 @@ static DWORD WINAPI Scan(LPVOID) {
             pixelData = nullptr;                    // the original's pixels, from the render thread
             ResetEvent(pixelsReady);
             InterlockedExchange(&pixelsWanted, 1);
-            if (WaitForSingleObject(pixelsReady, 20000) == WAIT_OBJECT_0 && pixelData) {
+            WaitForSingleObject(pixelsReady, INFINITE);    // (no time limit: the present hook always answers)
+            if (pixelData) {
                 if (launchDone) WaitForSingleObject(launchDone, INFINITE);
                 UINT64 hash = Fnv(pixelData, (size_t)512 * 256 * 8);
                 char path[MAX_PATH];
@@ -487,11 +487,13 @@ static void Frame(bool want) {
             if (!wake) {                            // the fix's reading thread, made at the first need
                 wake = CreateEventW(nullptr, FALSE, FALSE, nullptr);
                 pixelsReady = CreateEventW(nullptr, TRUE, FALSE, nullptr);
-                if (!wake || !pixelsReady || !CreateThread(nullptr, 0, Scan, nullptr, 0, nullptr)) {
+                HANDLE thread = wake && pixelsReady ? CreateThread(nullptr, 0, Scan, nullptr, 0, nullptr) : nullptr;
+                if (!thread) {
                     usable = false;
                     Log("caustic sheet: no thread, not used");
                     break;
                 }
+                CloseHandle(thread);                // (the thread runs on; the handle is not needed)
             }
             asked = now;
             attempts++;
@@ -553,7 +555,7 @@ static void Install() {
     vtImage = (UINT64)(base + vi);
     vtFrame = (UINT64)(base + vf);
     usable = true;
-    Log("caustic sheet: ready (simtick2.txt, 16777216)");
+    Log("caustic sheet: ready");
 }
 
 }  // namespace CausticSheet

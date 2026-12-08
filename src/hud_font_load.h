@@ -60,13 +60,13 @@ static unsigned char* g_hudFontLA = nullptr;                    // HUD_FONT_H ro
 namespace HudFontPak {
 
 // ---- the 22 cells in the font's picture (GeekSpeak_Outline4K: its texture rectangles x 1024 x 3638, rounded)
-struct CellSource { char ch; unsigned short sx, sy; };
+struct CellSource { unsigned short sx, sy; };
 static const CellSource kCells[HUD_GLYPH_COUNT] = {
-    { '0', 771, 0 }, { '1', 830, 0 }, { '2', 867, 0 }, { '3', 919, 0 }, { '4', 0, 107 }, { '5', 61, 107 },
-    { '6', 114, 107 }, { '7', 169, 107 }, { '8', 219, 107 }, { '9', 274, 107 }, { 'F', 797, 107 },
-    { 'P', 334, 214 }, { 'S', 512, 214 },
-    { 'A', 519, 107 }, { 'B', 573, 107 }, { 'D', 687, 107 }, { 'E', 746, 107 }, { 'M', 146, 214 }, { 'O', 268, 214 },
-    { 'T', 567, 214 }, { 'V', 667, 214 }, { '.', 690, 0 },
+    /* '0' */ { 771, 0 },   /* '1' */ { 830, 0 },   /* '2' */ { 867, 0 },   /* '3' */ { 919, 0 },   /* '4' */ { 0, 107 },   /* '5' */ { 61, 107 },
+    /* '6' */ { 114, 107 }, /* '7' */ { 169, 107 }, /* '8' */ { 219, 107 }, /* '9' */ { 274, 107 }, /* 'F' */ { 797, 107 },
+    /* 'P' */ { 334, 214 }, /* 'S' */ { 512, 214 },
+    /* 'A' */ { 519, 107 }, /* 'B' */ { 573, 107 }, /* 'D' */ { 687, 107 }, /* 'E' */ { 746, 107 }, /* 'M' */ { 146, 214 }, /* 'O' */ { 268, 214 },
+    /* 'T' */ { 567, 214 }, /* 'V' */ { 667, 214 }, /* '.' */ { 690, 0 },
 };
 static const int kPicW = 1024, kPicH = 3638;
 static const unsigned long long kStripHash = 0xe9ac58102c709377ull;   // expected FNV-1a 64-bit hash of the 1147x106 strip
@@ -77,7 +77,7 @@ static unsigned long long Fnv64(const unsigned char* p, size_t n) {
     return h;
 }
 
-// The game font's strip (HUD_FONT_W x 106, luminance + alpha) from the pak at `path`, or false + why.
+// The game font's strip (HUD_FONT_W x 106, luminance + alpha) from the pak at `path`, or nullptr + why.
 static unsigned char* StripFromPak(const wchar_t* path, int* blocksUsed, char* why, size_t whySize) {
     IgaPak::Pak pak;
     if (!IgaPak::Open(path, pak, why, whySize) || !IgaPak::FindFile(pak, "fonts/GeekSpeak_Outline4K.igz", why, whySize)) return nullptr;

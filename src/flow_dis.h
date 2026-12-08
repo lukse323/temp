@@ -7,7 +7,6 @@
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
-#include <algorithm>
 #include <vector>
 #if defined(_M_X64) || defined(__SSE2__)
 #include <emmintrin.h>
@@ -1057,72 +1056,6 @@ static inline void QuantizeFlow(const float* flow, int count, float unit, signed
         else if (q > 127) q = 127;
         out[i] = (signed char)q;
     }
-}
-
-// Mean absolute Laplacian of an RGB 0..1 image (matches cv2.Laplacian(img.mean(2), CV_32F) with BORDER_REFLECT_101)
-static float SharpnessRgb(const float* rgb, int n, float* grayBuf) {
-    int total = n * n;
-    for (int i = 0; i < total; i++) {
-        const float* p = rgb + (size_t)i * 3;
-        grayBuf[i] = (p[0] + p[1] + p[2]) * (1.0f / 3.0f);
-    }
-    double sum = 0.0;
-    for (int y = 0; y < n; y++) {
-        int ym = (y > 0) ? y - 1 : 1;
-        int yp = (y + 1 < n) ? y + 1 : n - 2;
-        const float* rm = grayBuf + (size_t)ym * n;
-        const float* rc = grayBuf + (size_t)y * n;
-        const float* rp = grayBuf + (size_t)yp * n;
-        for (int x = 0; x < n; x++) {
-            int xm = (x > 0) ? x - 1 : 1;
-            int xp = (x + 1 < n) ? x + 1 : n - 2;
-            float lap = rm[x] + rp[x] + rc[xm] + rc[xp] - 4.0f * rc[x];
-            sum += fabsf(lap);
-        }
-    }
-    return (float)(sum / (double)total);
-}
-
-// Mean absolute Laplacian of clipped unsharp-masked RGB: clip(pic + amount*(pic - soft), 0, 1)
-static float SharpnessUnsharp(const float* pic, const float* soft, float amount, int n, float* grayBuf) {
-    int total = n * n;
-    for (int i = 0; i < total; i++) {
-        const float* p = pic + (size_t)i * 3;
-        const float* s = soft + (size_t)i * 3;
-        float r = p[0] + amount * (p[0] - s[0]); r = r < 0.0f ? 0.0f : (r > 1.0f ? 1.0f : r);
-        float g = p[1] + amount * (p[1] - s[1]); g = g < 0.0f ? 0.0f : (g > 1.0f ? 1.0f : g);
-        float b = p[2] + amount * (p[2] - s[2]); b = b < 0.0f ? 0.0f : (b > 1.0f ? 1.0f : b);
-        grayBuf[i] = (r + g + b) * (1.0f / 3.0f);
-    }
-    double sum = 0.0;
-    for (int y = 0; y < n; y++) {
-        int ym = (y > 0) ? y - 1 : 1;
-        int yp = (y + 1 < n) ? y + 1 : n - 2;
-        const float* rm = grayBuf + (size_t)ym * n;
-        const float* rc = grayBuf + (size_t)y * n;
-        const float* rp = grayBuf + (size_t)yp * n;
-        for (int x = 0; x < n; x++) {
-            int xm = (x > 0) ? x - 1 : 1;
-            int xp = (x + 1 < n) ? x + 1 : n - 2;
-            float lap = rm[x] + rp[x] + rc[xm] + rc[xp] - 4.0f * rc[x];
-            sum += fabsf(lap);
-        }
-    }
-    return (float)(sum / (double)total);
-}
-
-// Piecewise linear interpolation (matches np.interp)
-static float Interp1(float x, const float* xp, const float* fp, int n) {
-    if (x <= xp[0]) return fp[0];
-    if (x >= xp[n - 1]) return fp[n - 1];
-    int lo = 0, hi = n - 1;
-    while (hi - lo > 1) {
-        int mid = (lo + hi) >> 1;
-        if (xp[mid] <= x) lo = mid; else hi = mid;
-    }
-    float d = xp[hi] - xp[lo];
-    if (d <= 0.0f) return fp[lo];
-    return fp[lo] + (fp[hi] - fp[lo]) * ((x - xp[lo]) / d);
 }
 
 // 2x cubic upsample of single-channel float image of side n, BORDER_REPLICATE

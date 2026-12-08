@@ -11,7 +11,6 @@
 // steps the game's iterator through that order (re-scanning if an element relocates mid-pass, skipping if removed).
 // Guarded by prologues at 0xe45410 and 0x5166c0 and all four call sites in 0x33e200. On the Xbox build three of the four
 // are inlined in the walk: those sites are patched to jump to stubs instead (see Install).
-#include <algorithm>
 namespace WalkOrder {
 
 typedef void*(__fastcall* BeginFn)(BYTE*, BYTE*);
@@ -22,8 +21,6 @@ static NextFn realNext = nullptr;
 static BYTE* base = nullptr;
 static UINT_PTR pass2Begin = 0, pass2Next = 0, pass3Begin = 0, pass3Next = 0;
 static bool orderOn = false;
-// Descending address order (highest first) ensures landing preserves stick velocity and slide start uses pre-turn facing.
-static const bool descending = true;
 static volatile LONG sorted2 = 0, sorted3 = 0, moved = 0, gone = 0, told = 0, tooBig = 0;
 static volatile LONG seen2 = 0, max2 = 0;               // pass 2 starts observed and maximum pass 2 slot count
 
@@ -42,7 +39,7 @@ static UINT32 Slots(BYTE* map) {                       // (map +0x20 & 0xfffffff
 }
 
 
-// ---- the fixed order (walkorder.on) ----
+// ---- the fixed order ----
 struct Run {                                            // one sorted pass in progress (passes can nest: another
     BYTE* iter; BYTE* map; int off; UINT32 n;           // holder's walk inside a handler)
     int count, pos;
@@ -118,11 +115,11 @@ static Run* BuildSorted(BYTE* map, BYTE* iterKey, BYTE* iterSrc, int off, volati
         if (r->count > max2) InterlockedExchange(&max2, r->count);
     }
     if (r->count < 2) return nullptr;                   // (nothing to order)
-    // sort the slots by their element's address (insertion order of a few dozen: no allocation, stable)
+    // sort the slots by descending element address (highest first ensures landing preserves stick velocity and slide start uses pre-turn facing)
     for (int a = 1; a < r->count; a++) {
         UINT32 i = r->idx[a]; BYTE* e = r->elem[a];
         int b = a - 1;
-        while (b >= 0 && (descending ? (UINT_PTR)r->elem[b] < (UINT_PTR)e : (UINT_PTR)r->elem[b] > (UINT_PTR)e)) {
+        while (b >= 0 && (UINT_PTR)r->elem[b] < (UINT_PTR)e) {
             r->idx[b + 1] = r->idx[b]; r->elem[b + 1] = r->elem[b]; b--;
         }
         r->idx[b + 1] = i; r->elem[b + 1] = e;
@@ -339,7 +336,7 @@ static void Install() {
         if (!DetourOn(base + 0x5166c0, (void*)Next, (void**)&realNext, "walk order: map next 5166c0")) { orderOn = false; }
     }
     if (orderOn) Log("walk order: on (the state walk's passes 2 and 3 in their elements' address order = the same every launch; %s)",
-                     descending ? "highest address first" : "lowest address first");
+                     "highest address first");
 }
 
 }  // namespace WalkOrder

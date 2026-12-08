@@ -221,7 +221,7 @@ static void Install() {
         return;
     }
     Log("sound cb: a sound with a script waiting for its end finishes on the game's time, from its start offset at its "
-        "pitch (soundcb.on)");
+        "pitch");
 }
 
 }  // namespace SoundCallback

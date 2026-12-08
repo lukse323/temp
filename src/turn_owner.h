@@ -27,7 +27,7 @@ typedef void(__fastcall* ExitFn)(BYTE*, BYTE*);
 static ExitFn realExit = nullptr;
 struct Last { BYTE* comp; UINT32 frame; BYTE* owner; };
 static Last last[32];
-static volatile LONG kept = 0, told = 0;
+static volatile LONG told = 0;
 
 static UINT32 Frame() {
     BYTE* clock = *(BYTE**)Exe::AtZ(base, 0x1a61888);
@@ -48,11 +48,11 @@ static bool flushing = false;
 struct Exited { BYTE* h; UINT32 walk; };
 static Exited exited[32];
 static int exitedNext = 0;
-static volatile LONG heldRun = 0, heldSkipped = 0, heldOverflow = 0, toldSkip = 0;
+static volatile LONG toldSkip = 0;
 
 static bool DeferTurn(BYTE* h, BYTE* ent, BYTE* holder, void* d) {   // true = held (the caller returns 0)
     if (!onLast || flushing || !curWalk) return false;
-    if (nDeferred >= 64) { InterlockedIncrement(&heldOverflow); return false; }   // (never seen: run in place)
+    if (nDeferred >= 64) return false;                               // (never seen: run in place)
     deferred[nDeferred++] = { h, ent, holder, d, curWalk };
     return true;
 }
@@ -73,13 +73,11 @@ static void FlushWalk(UINT32 walk) {
         bool gone = false;
         for (int k = 0; k < 32; k++) if (exited[k].walk == walk && exited[k].h == x.h) gone = true;
         if (gone) {
-            InterlockedIncrement(&heldSkipped);
             if (InterlockedIncrement(&toldSkip) <= 10)
                 Log("turn last: update %u: the turning handler %p exited later in the walk: its held update not run", Frame(), x.h);
             continue;
         }
         ((TurnFn)Exe::At(base, 0x37d350))(x.h, x.ent, x.holder, x.d);   // (through whatever hook is on)
-        InterlockedIncrement(&heldRun);
     }
     nDeferred = keep;
     flushing = false;
@@ -127,7 +125,6 @@ static void After(BYTE* comp, BYTE* h, BYTE* before) {
         *(float*)(h + 0x68) == *(float*)(before + 0x68) && *(float*)(h + 0x60) == 0.0f && *(float*)(before + 0x60) > 0.0f) {
         *(BYTE**)(comp + 0xa0) = before;
         now = before;
-        InterlockedIncrement(&kept);
         if (InterlockedIncrement(&told) <= 20)
             Log("turn owner: update %u: a 0-speed claim (%p) left the component %p with the turning handler %p (speed %.0f) "
                 "claimed earlier in the same update", fr, h, comp, before, *(float*)(before + 0x60));
@@ -155,8 +152,8 @@ static void __fastcall XboxClaimFinish(BYTE* comp, BYTE* h) {
 static void InstallWalk() {                             // hook state walk 0x33e200 to flush deferred turning updates
     if (!onLast) return;
     if (!DetourOn(Exe::At(base, 0x33e200), (void*)Walk, (void**)&realWalk, "turn rate: state walk 33e200")) {
-        if (onLast) { onLast = false; onRate = false; Log("turn last: the walk not hooked: off (parts off too)"); }
-    } else if (onLast) Log("turn last: on (the turning updates last in every walk; parts 1..3 off)");
+        if (onLast) { onLast = false; onRate = false; Log("turn last: the walk not hooked: off"); }
+    } else if (onLast) Log("turn last: on (the turning updates run at the end of every walk)");
 }
 
 static void Install() {
@@ -265,8 +262,7 @@ static void Install() {
                    !DetourOn(ex, (void*)Exit, (void**)&realExit, "turn rate: handler exit 34a350")))
         onRate = false;
     if (onRate) InstallWalk();
-    Log("turn owner: on; tie rule %s, turn rate %s (part 3 %s, turn last %s)", onTie ? "on" : "off", onRate ? "on" : "off",
-        "off",
+    Log("turn owner: on; tie rule %s, turn rate %s (turn last %s)", onTie ? "on" : "off", onRate ? "on" : "off",
         onLast ? "on" : "off");
 }
 

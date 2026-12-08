@@ -34,7 +34,6 @@ struct Sheet {
     UINT px;                        // the new sheet's cell side
     bool strip;                     // its settings are filmstrip operators (found through their file's directory)
     // what was found and done
-    BYTE* imageObject;
     BYTE* frames[8];
     int frameCount;
     float oldRate[8];
@@ -168,12 +167,50 @@ static void ScanRegion(BYTE* start, SIZE_T size) {
     }
 }
 
+// ---- the sheets' textures, made on the render thread ----
+// The scan threads read and prepare a sheet's data, but its texture and view are made in the present hook, on the thread
+// that draws the game, so no D3D11 call of the fix runs beside the game's own rendering (a texture of a sheet is about
+// 50 MB). Used by CausticSheet too. The scan thread waits as long as it takes: the game presents every frame, loads
+// included.
+struct MakeJob {
+    ID3D11Device* device; const D3D11_TEXTURE2D_DESC* desc; const D3D11_SUBRESOURCE_DATA* parts;
+    ID3D11Texture2D** texture; ID3D11ShaderResourceView** view; HANDLE done; bool ok;
+};
+static MakeJob* volatile makeJob = nullptr;
+static SRWLOCK makeLock = SRWLOCK_INIT;                 // one job at a time (two scan threads)
+
+static bool MakeOnRender(ID3D11Device* dev, const D3D11_TEXTURE2D_DESC& d, const D3D11_SUBRESOURCE_DATA* parts,
+                         ID3D11Texture2D** texture, ID3D11ShaderResourceView** view) {
+    *texture = nullptr;
+    *view = nullptr;
+    if (!dev) return false;
+    HANDLE done = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    if (!done) return false;
+    MakeJob job = { dev, &d, parts, texture, view, done, false };
+    AcquireSRWLockExclusive(&makeLock);
+    InterlockedExchangePointer((PVOID volatile*)&makeJob, &job);
+    WaitForSingleObject(done, INFINITE);
+    ReleaseSRWLockExclusive(&makeLock);
+    CloseHandle(done);
+    return job.ok;
+}
+
+static void RunMakeJob() {                              // (the present hook)
+    MakeJob* job = (MakeJob*)InterlockedExchangePointer((PVOID volatile*)&makeJob, nullptr);
+    if (!job) return;
+    if (SUCCEEDED(job->device->CreateTexture2D(job->desc, job->parts, job->texture))) {
+        if (SUCCEEDED(job->device->CreateShaderResourceView(*job->texture, nullptr, job->view))) job->ok = true;
+        else { (*job->texture)->Release(); *job->texture = nullptr; }
+    }
+    SetEvent(job->done);
+}
+
 // The fix's texture, made from the file: dxt5, every level the file has (each side a multiple of 4), in the original's format.
 static bool Load(const Sheet& sheet, DXGI_FORMAT format, ID3D11Texture2D** texture, ID3D11ShaderResourceView** view) {
     char path[MAX_PATH];
     sprintf_s(path, "%s" SHEET_DIR "%s", folder, sheet.file);
-    FILE* f = nullptr;
-    if (fopen_s(&f, path, "rb") != 0 || !f) {
+    FILE* f = FixOpen(path, L"rb");
+    if (!f) {
         Log("hud sheets: %s is not there", path);
         return false;
     }
@@ -203,10 +240,7 @@ static bool Load(const Sheet& sheet, DXGI_FORMAT format, ID3D11Texture2D** textu
             D3D11_TEXTURE2D_DESC d = {};
             d.Width = width; d.Height = height; d.MipLevels = levels; d.ArraySize = 1; d.Format = format;
             d.SampleDesc.Count = 1; d.Usage = D3D11_USAGE_IMMUTABLE; d.BindFlags = D3D11_BIND_SHADER_RESOURCE;
-            if (SUCCEEDED(device->CreateTexture2D(&d, parts, texture))) {
-                if (SUCCEEDED(device->CreateShaderResourceView(*texture, nullptr, view))) done = true;
-                else { (*texture)->Release(); *texture = nullptr; }
-            }
+            done = MakeOnRender(device, d, parts, texture, view);
             Log("hud sheets: %s: %u x %u, %u levels, format %d: %s", sheet.file, width, height, levels, (int)format, done ? "made" : "NOT made");
         } else {
             Log("hud sheets: %s is not a whole dxt5 picture", path);
@@ -246,9 +280,9 @@ static BYTE* pixelData = nullptr;                   // the original's level 0, i
 static UINT pixelW = 0, pixelH = 0;
 
 static void ReadPixels() {
-    LONG s = pixelsFor;
-    if (s < 0 || !device) return;
-    InterlockedExchange(&pixelsFor, -1);
+    if (pixelsFor < 0 || !device) return;
+    LONG s = InterlockedExchange(&pixelsFor, -1);
+    if (s < 0) return;
     BYTE* record = nullptr;
     DXGI_FORMAT format;
     ID3D11Texture2D* original = nullptr;
@@ -293,8 +327,8 @@ static bool Generate(Sheet& sheet, int s, DXGI_FORMAT format, ID3D11Texture2D** 
     pixelData = nullptr;
     ResetEvent(pixelsReady);
     InterlockedExchange(&pixelsFor, s);
-    if (WaitForSingleObject(pixelsReady, 20000) != WAIT_OBJECT_0 || !pixelData) {
-        InterlockedExchange(&pixelsFor, -1);
+    WaitForSingleObject(pixelsReady, INFINITE);         // (no time limit: the present hook always answers, so pixelData is
+    if (!pixelData) {                                   // never written after the wait has ended)
         Log("hud sheets: the original's pixels could not be read");
         return false;
     }
@@ -313,17 +347,10 @@ static bool Generate(Sheet& sheet, int s, DXGI_FORMAT format, ID3D11Texture2D** 
     D3D11_TEXTURE2D_DESC d = {};
     d.Width = W; d.Height = H; d.MipLevels = levels; d.ArraySize = 1; d.Format = format;
     d.SampleDesc.Count = 1; d.Usage = D3D11_USAGE_IMMUTABLE; d.BindFlags = D3D11_BIND_SHADER_RESOURCE;
-    bool done = false;
-    if (SUCCEEDED(device->CreateTexture2D(&d, parts, texture))) {
-        if (SUCCEEDED(device->CreateShaderResourceView(*texture, nullptr, view))) done = true;
-        else { (*texture)->Release(); *texture = nullptr; }
-    }
+    bool done = MakeOnRender(device, d, parts, texture, view);
     char out[MAX_PATH];
     sprintf_s(out, "%s" SHEET_DIR "%s", folder, sheet.file);
-    FILE* w = nullptr;
-    bool written = done && fopen_s(&w, out, "wb") == 0 && w && fwrite(dds, 1, total, w) == total;
-    if (w) fclose(w);
-    if (done && !written) DeleteFileA(out);
+    bool written = done && FixWriteWhole(out, dds, total);
     free(dds);
     Log("hud sheets: %s MADE from the game's texture in %llu ms: %u pictures, %u x %u, %u levels, %s; %s", sheet.file,
         GetTickCount64() - began, count, W, H, levels, done ? "in use" : "NOT made", written ? "kept for the next start" : "not written to disk");
@@ -426,22 +453,23 @@ static void Apply(int s) {
     BYTE* record = nullptr;
     DXGI_FORMAT format;
     if (!sheet.newView || !found[s].image || !IsImage(found[s].image, sheet) || !Original(found[s].image, &record, &format)) return;
-    sheet.imageObject = found[s].image;
     sheet.frameCount = found[s].frameCount;
     memcpy(sheet.frames, found[s].frames, sizeof(sheet.frames));
     sheet.stripCount = found[s].stripCount;
     memcpy(sheet.strips, found[s].strips, sizeof(sheet.strips));
-    __try {
+    sheet.newTexture->AddRef();                             // the game's own count on what its record holds (it lets go
+    sheet.newView->AddRef();                                // of these when it lets go of the picture): taken before the
+    __try {                                                 // record holds them
         sheet.record = record;
         sheet.oldTexture = *(void**)record;
         sheet.oldView = *(void**)(record + 0x10);
         *(void**)record = sheet.newTexture;
         *(void**)(record + 0x10) = sheet.newView;
     } __except (EXCEPTION_EXECUTE_HANDLER) {
+        sheet.newTexture->Release();
+        sheet.newView->Release();
         return;
     }
-    sheet.newTexture->AddRef();                             // the game's own count on what its record holds:
-    sheet.newView->AddRef();                                // it lets go of these when it lets go of the picture
     Settings(sheet, true);
     sheet.applied = true;
     Log("hud sheets: %s in place: %d sheets and %d filmstrip operators set to %u x %u cells, %u pictures a turn (%u x %u)",
@@ -472,10 +500,14 @@ static void Restore(Sheet& sheet) {
 
 // From the present hook: the device, once.
 static void OnPresent(IDXGISwapChain* sc) {
+    RunMakeJob();                                           // (a scan thread waits for a sheet's texture: see MakeOnRender)
     if (pixelsFor >= 0) ReadPixels();                       // (the scan thread waits for the original's pixels)
     if (device || !usable) return;
     ID3D11Device* d = nullptr;
-    if (SUCCEEDED(sc->GetDevice(__uuidof(ID3D11Device), (void**)&d)) && d) device = d;     // (kept for the whole run)
+    if (SUCCEEDED(sc->GetDevice(__uuidof(ID3D11Device), (void**)&d)) && d) {
+        device = d;                                         // (kept for the whole run)
+        Log("hud sheets: the game's D3D11 device, creation flags 0x%x", d->GetCreationFlags());
+    }
 }
 
 // From the game's thread, every iteration of its loop.
@@ -505,11 +537,13 @@ static void Frame(UINT wanted) {                            // (a bit a sheet)
         if (!wake) {                                        // the fix's reading thread, made at the first need
             wake = CreateEventW(nullptr, FALSE, FALSE, nullptr);
             pixelsReady = CreateEventW(nullptr, TRUE, FALSE, nullptr);
-            if (!wake || !pixelsReady || !CreateThread(nullptr, 0, Scan, nullptr, 0, nullptr)) {
+            HANDLE thread = wake && pixelsReady ? CreateThread(nullptr, 0, Scan, nullptr, 0, nullptr) : nullptr;
+            if (!thread) {
                 usable = false;
                 Log("hud sheets: no thread, not used");
                 return;
             }
+            CloseHandle(thread);                            // (the thread runs on; the handle is not needed)
         }
         scanning = true;
         SetEvent(wake);
@@ -551,7 +585,7 @@ static void Install() {
     stripUsable = atStrip && memcmp(base + atStrip, Exe::xbox ? expectedStripXbox : expectedStrip,
                                     Exe::xbox ? sizeof(expectedStripXbox) : sizeof(expectedStrip)) == 0;
     usable = true;
-    Log("hud sheets: ready (simtick2.txt, 2 and 8)%s", stripUsable ? "" : "; the filmstrip operators' guard failed: the crate's sheet is not used");
+    Log("hud sheets: ready (Wumpa fruit and crate sheets)%s", stripUsable ? "" : "; the filmstrip operators' guard failed: the crate's sheet is not used");
 }
 
 }  // namespace HudSheets

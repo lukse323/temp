@@ -39,7 +39,7 @@ static bool cacheValid = false, cacheFull = false;
 static LONG cacheChanges = 0;
 static EnumCallback gameCallback = nullptr;
 static int walkCount = 0;
-static LONG realWalks = 0, replays = 0, minuteReal = 0, minuteReplays = 0, minutesTold = 0;
+static LONG realWalks = 0, minuteReal = 0, minuteReplays = 0, minutesTold = 0;
 static double minuteLongest = 0.0, minuteTotal = 0.0;
 static ULONGLONG minuteStart = 0;
 
@@ -105,7 +105,6 @@ static HRESULT STDMETHODCALLTYPE Detour(void* self, DWORD devType, EnumCallback 
     }
     for (int i = 0; i < cacheCount; i++)            // (the game's callback returns DIENUM_CONTINUE: 1)
         if (cb(cache[i], ref) == 0) break;
-    InterlockedIncrement(&replays);
     Minute(0.0, false);
     return S_OK;
 }
