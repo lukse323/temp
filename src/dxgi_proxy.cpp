@@ -95,7 +95,6 @@ static const char* const kReleaseOn[] = { "simtick60.on", "keyboardfix.on", "sou
                                           "lookatkeep.on",    // preserve yaw on vertical look-at directions
                                           "networkpool.on",   // raise MP_NETWORK pool from 4820 to 8192 KiB
                                           "leaderentries.on", // fix leaderboard entry list ownership leak
-                                          "seedpin.on",       // deterministic RNG state at map start
                                           "walkorder.on",     // deterministic address-sorted behavior state walk
                                           "fadestep.on",      // screen fades on the 60 Hz steps above 60 FPS (vehicle start)
                                           "havokst.on",       // physics simulation on one thread (deterministic contacts)
@@ -472,7 +471,7 @@ static bool UncappedPhysicsActive(LONG cap = -1) {
 // from the left and top, only while the start screen's levels are loaded (the title, the game choice and its menus:
 // sim_tick.h's FrontEnd() sets g_frontEndNow every frame). Never in a level. The font has the digits, the space and
 // A B D E F M O P S T V . for it (hud_font_load.h). The log has the version at start too.
-#define FIX_VERSION "1.0.2"
+#define FIX_VERSION "1.0.3"
 static const char kVersionLine[] = "V" FIX_VERSION;
 static volatile LONG g_frontEndNow = 0;                 // 1 while the start screen's levels are loaded (sim_tick.h)
 
@@ -2091,7 +2090,6 @@ static void InstallMenuValueSpy() {
 }
 
 #include "keyboard_fix.h"
-#include "seed_pin.h"            // deterministic RNG state at map start; clock/date RNG hooks
 #include "sound_freeze.h"
 #include "sound_callback.h"       // sound-finished script callbacks on the game's stepped clock
 #include "device_poll.h"         // DirectInput HID scan only on device arrival/removal
@@ -2130,8 +2128,6 @@ static void LateInstall(const char* from) {
         ApplyFpsListFix();
         InstallMenuValueSpy();
         KeyboardFix::Install();         // (Xbox: import 0x137e938, refresh 0xb3f0e4 (rdi), poll slot 0x16fa510)
-        SeedPin::Install();             // (before SoundFreeze; Xbox: the list node's clock read inlined at 0xc8e872, the
-                                        // featured day's two multiplies folded into one at 0x7372b3)
         SoundFreeze::Install();
         SoundCallback::Install();       // (Xbox: the poll's sound system in r14, the start's in r12)
         FallSoundFix::Install();        // (Xbox: the same bug in 0x21b6d0, its dead-instance path at 0x21b955)
@@ -2159,7 +2155,6 @@ static void LateInstall(const char* from) {
     ApplyFpsListFix();
     InstallMenuValueSpy();
     KeyboardFix::Install();
-    SeedPin::Install();             // before SoundFreeze, whose map-start hook calls SeedPin::AtMapStart
     SoundFreeze::Install();
     SoundCallback::Install();
     FallSoundFix::Install();

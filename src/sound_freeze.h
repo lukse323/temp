@@ -7,16 +7,15 @@
 // skips the minigame stop and leaves +0xb8 set on the next map, suppressing reverb until the next respawn.
 // Patch: replaces the 8-byte sequence at exe+0x30de96 (where the game sets _isBetweenMaps +0x10 = 0 and
 // _gameSoundOn +0x20 = 1 before loading map entities/scripts) with a call to a near stub that performs both writes,
-// invokes SeedPin::AtMapStart(), and clears +0xb8 if still set. Guarded by the 9 bytes at exe+0x30de96.
+// counts the map start, and clears +0xb8 if still set. Guarded by the 9 bytes at exe+0x30de96.
 namespace SoundFreeze {
 
 static LONG cleared = 0;
 static volatile LONG mapStarts = 0;             // incremented at every map start (including restarts)
 
-// Performs the two original CGameSound writes, notifies SeedPin, and clears a stale freeze flag. `sound` is rax.
+// Performs the two original CGameSound writes, counts the map start, and clears a stale freeze flag. `sound` is rax.
 static void AtMapStart(BYTE* sound) {
     InterlockedIncrement(&mapStarts);
-    SeedPin::AtMapStart();                      // reset gameplay and AI RNG state before map entities/scripts load
     sound[0x10] = 0;                            // _isBetweenMaps
     sound[0x20] = 1;                            // _gameSoundOn
     if (sound[0xb8]) {

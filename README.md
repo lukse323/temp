@@ -1,8 +1,8 @@
 # Crash Bandicoot N. Sane Trilogy: Unofficial PC Patch
 
 A fix for the PC version of Crash Bandicoot N. Sane Trilogy. It lets the game run above 60 FPS while playing exactly as
-it does at 60, makes it give the same result every time you play, and fixes a set of bugs in the original game. It adds
-no content and changes no mechanics: every glitch stays.
+it does at 60, removes differences from one launch to the next, and fixes a set of bugs in the original game. It adds
+no content and changes no mechanics: every glitch stays, and random events stay random.
 
 Works with the **Steam** version and the **Xbox app / PC Game Pass** version (v1.0.3.0).
 
@@ -14,7 +14,7 @@ Works with the **Steam** version and the **Xbox app / PC Game Pass** version (v1
 
 ## Install
 
-1. Download `crash-nst-fix-v1.0.2.zip` from the [latest release](../../releases/latest).
+1. Download `crash-nst-fix-v1.0.3.zip` from the [latest release](../../releases/latest).
 2. Open the game's folder:
    - **Steam:** in your library, right-click the game, then *Manage* > *Browse local files*.
    - **Xbox app:** `C:\XboxGames\Crash Bandicoot- N. Sane Trilogy\Content` (or the `XboxGames` folder on the drive
@@ -23,7 +23,7 @@ Works with the **Steam** version and the **Xbox app / PC Game Pass** version (v1
 4. Start the game as usual.
 
 The FPS counter in the top-left corner, in the game's own font, means the fix is running. It cannot be turned off, and
-it turns red while **Uncapped Physics** is in effect. The start screen also shows its version (`V1.0.2`) in the
+it turns red while **Uncapped Physics** is in effect. The start screen also shows its version (`V1.0.3`) in the
 bottom-left corner.
 
 ![The start screen with the version and the FPS counter](images/start-screen.jpg)
@@ -72,18 +72,16 @@ it makes from your own game files, your settings, and its log (`fix.log`: please
   frame times. Each cap keeps its own physics, so strategies for lower caps work as before.
 - Loads and pauses no longer shift what happens after them.
 
-### The same result every time
+### The same on every launch
 
 In the original game some outcomes change from one launch to the next, depending on where things happen to sit in
 memory, on the PC's clock or on thread timing. The fix makes the game take one outcome the original game itself gives,
-every time.
+every time. Random events are not touched: the game's random numbers work as in the original game.
 
 - **Bad Analog:** a slide right after a spin no longer ignores the stick for about 0.2 s in some sessions.
 - **Turning:** Crash's turning updates run in the same order every launch.
 - **Move order:** Crash's moves (running, landing, sliding, turning) run in one fixed order every frame. For example, a
   spin against a wall in Eel Deal or Air Crash pushed Crash out by different amounts on different launches.
-- **Random events:** every random number generator starts from the same seed at every level start and RESTART, so the
-  same inputs give the same random events (and, at 60 FPS and below, broken crates fall apart the same way).
 - **Physics:** the physics engine runs on one thread in a fixed order, so results no longer depend on thread timing
   (for example a jump take-off in Dino Might).
 - **Script sounds:** scripts that wait for a sound to end (the Crash 3 hub portals, the Crash 2 Cortex fight, the
