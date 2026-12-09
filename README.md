@@ -44,9 +44,6 @@ Delete it to get the defaults back.
 - **MAX FPS choices:** the values the MAX FPS option offers (Unlimited, 30 ... 720 by default). Keep only the values you
   want (for example `30, 60`) or add up to 32 values from 30 to 2000 (0 = Unlimited).
 
-Updating from 1.0.3 or older: the fix moves your settings from `physics.txt`, `fpspos.txt` and `maxfps_list.txt` into
-`settings.txt` and removes those files.
-
 The fix creates the `fix` folder itself the first time the game starts. It holds everything the fix uses: the pictures
 it makes from your own game files, your settings, and its log (`fix.log`: please include it with bug reports).
 
