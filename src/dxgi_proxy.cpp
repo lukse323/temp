@@ -80,9 +80,8 @@ static void Log(const char* fmt, ...) {
 }
 
 // ---------------- fix folder and built-in feature configuration ----------------
-// All runtime files (log fix.log, remembered MAX FPS in maxfps_last.txt, the MAX FPS choices in maxfps_list.txt,
-// counter side in fpspos.txt, Uncapped Physics in physics.txt, and generated DDS caches) live in
-// FIX_FOLDER beside dxgi.dll.
+// All runtime files (log fix.log, the player's settings in settings.txt, remembered MAX FPS in maxfps_last.txt, and
+// generated DDS caches) live in FIX_FOLDER beside dxgi.dll.
 // Feature switches (*.on) are answered directly from kReleaseOn[] without checking disk, and simulation
 // interpolation masks are fixed constants below (every rendered frame interpolates between two computed
 // 60 Hz simulation states, one step behind, for uniform frame pacing).
@@ -102,7 +101,7 @@ static const char* const kReleaseOn[] = { "simtick60.on", "keyboardfix.on", "sou
                                           "dropshadow.on",    // Crash's round drop shadow kept after a time-trial restart
                                           "tallyjump.on",     // keyboard Jump speeds up the Crash 1 level-end crate drop
                                           "fallsoundfix.on",  // a looping sound restarted at its own stop ends with the stop (falling wind)
-                                          "menurows.on" };    // Uncapped Physics and FPS Counter rows in Graphics Options
+                                          "vfxmodelspawn.on" }; // newly spawned VFX models run their first update even at dt=0
 // Built-in simulation interpolation bitmasks (see sim_tick.h):
 //   kNoFileMask:  interpolated entities, bones, effects, particles, attachments, camera, and audio/timing fixes.
 //   kNoFileMask2: includes HUD fruit/crate sheets (bits 1, 3), vehicle/water/ground bolts (bit 11),
@@ -379,8 +378,10 @@ static int GetMaxRefreshForMode(UINT w, UINT h) {
     return (int)best;
 }
 
-// The highest refresh rate of the game's monitor at its current mode. Read again when the window is on another monitor
-// (looked at once a second) or after a resize (ResizeTarget / ResizeBuffers set g_refreshHz to 0).
+// The refresh rate the game's monitor runs at now (in fullscreen the fix has switched it to its mode's highest rate; in a
+// window it is the rate set in Windows, which can be below the highest). Read again when the window is on another
+// monitor (looked at once a second) or after a mode change (ResizeTarget / ResizeBuffers / SetFullscreenState set
+// g_refreshHz to 0).
 static int GetRefreshHz() {
     static ULONGLONG lookedAt = 0;
     ULONGLONG now = GetTickCount64();
@@ -391,10 +392,13 @@ static int GetRefreshHz() {
     if (!g_refreshHz) {
         char device[CCHDEVICENAME + 1];
         g_refreshMonitor = GameMonitor(device, sizeof(device));
-        int hz = GetMaxRefreshForMode(0, 0);
+        DEVMODEA cur = {};
+        cur.dmSize = sizeof(cur);
+        int hz = EnumDisplaySettingsA(device[0] ? device : nullptr, ENUM_CURRENT_SETTINGS, &cur)
+                     && cur.dmDisplayFrequency > 1 ? (int)cur.dmDisplayFrequency : GetMaxRefreshForMode(0, 0);
         g_refreshHz = hz;
         lookedAt = now;
-        Log("target refresh for current mode: %d Hz (max supported, monitor %s)", hz, device[0] ? device : "primary");
+        Log("monitor refresh: %d Hz (as it runs now, monitor %s)", hz, device[0] ? device : "primary");
     }
     return g_refreshHz;
 }
@@ -437,21 +441,16 @@ static void LogMenuState();
 namespace SimTick { static bool LoadHold60(); }   // (a load above 60 runs at 60 FPS: PresentPacing, sim_tick.h)
 
 // FPS counter side and Uncapped Physics switch. The counter is always shown (in the game's own font) so a video
-// always proves the fix is running. The Graphics Options rows Uncapped Physics (Off / On, Off by default) and
-// FPS Counter (Left / Right, always at the top) (menu_rows.h) change g_uncappedPhysics / g_hudCorner in memory.
+// always proves the fix is running. Both values come from FIX_FOLDER\settings.txt (LoadSettings, below), read once at
+// the game's start and never changed while it runs: the game's menus have no row of the fix's.
 // Uncapped Physics is a switch for the uncapped speedrun category: when On and the effective cap (in-game or active
 // RTSS) is above 60 (or 0 = uncapped), the physics follow the frame rate as in the unmodified game instead of running
 // at 60 Hz, and the counter turns red so moderators can see it at once. Caps of 60 and below are unaffected.
-// FIX_FOLDER\fpspos.txt ("top-left" or "top-right"; anything else = top-left) and FIX_FOLDER\physics.txt ("uncapped"
-// or "capped"; only exact "uncapped" with optional trailing whitespace = On) are read once at start (LoadHudSettings)
-// and written when a value changes, from PresentPacing (SaveHudSettings), never from the input or GUI threads.
 // The counter scales with the picture's height.
 enum { kHudRight = 1 };
 static volatile LONG g_hudCorner = 0;                   // 0 = top left, kHudRight = top right
-static LONG g_savedHudCorner = 0;                       // last side on disk (fpspos.txt)
-static const char* const kHudCornerNames[2] = { "top-left", "top-right" };
+static const char* const kHudCornerNames[2] = { "top-left", "top-right" };   // (an older version's fpspos.txt)
 static volatile LONG g_uncappedPhysics = 0;             // Uncapped Physics: 0 Off (60 Hz above 60 FPS), 1 On (native above 60 FPS)
-static LONG g_savedUncappedPhysics = 0;                 // last value on disk (physics.txt)
 static volatile LONG g_rtssAppliedCap = 0;              // active RTSS cap adopted by SimTick::Frame (0 = none)
 
 // True while the physics follow the frame rate above 60 FPS (switch On and effective cap not in 1..60).
@@ -471,7 +470,7 @@ static bool UncappedPhysicsActive(LONG cap = -1) {
 // from the left and top, only while the start screen's levels are loaded (the title, the game choice and its menus:
 // sim_tick.h's FrontEnd() sets g_frontEndNow every frame). Never in a level. The font has the digits, the space and
 // A B D E F M O P S T V . for it (hud_font_load.h). The log has the version at start too.
-#define FIX_VERSION "1.0.3"
+#define FIX_VERSION "1.0.4"
 static const char kVersionLine[] = "V" FIX_VERSION;
 static volatile LONG g_frontEndNow = 0;                 // 1 while the start screen's levels are loaded (sim_tick.h)
 
@@ -482,76 +481,6 @@ static bool HudFilePath(const char* name, char* path, size_t size) {   // path t
     *(slash + 1) = 0;
     strcat_s(path, size, name);
     return true;
-}
-
-static void SetHudCorner(LONG corner, const char* from) {
-    if (corner < 0 || corner > 1) return;
-    LONG was = InterlockedExchange(&g_hudCorner, corner);
-    if (was != corner) Log("fps counter: %s (%s)", kHudCornerNames[corner], from);
-}
-
-static void SetUncappedPhysics(LONG on, const char* from) {
-    on = on ? 1 : 0;
-    LONG was = InterlockedExchange(&g_uncappedPhysics, on);
-    if (was != on) Log("physics: %s (%s)", on ? "uncapped above 60 FPS" : "60 Hz above 60 FPS", from);
-}
-
-static void LoadHudSettings() {
-    char path[MAX_PATH];
-    FILE* f = nullptr;
-    LONG corner = 0;
-    if (HudFilePath("fpspos.txt", path, sizeof(path)) && (f = FixOpen(path, L"r")) != nullptr) {
-        char word[32] = { 0 };
-        if (fscanf_s(f, "%31s", word, (unsigned)sizeof(word)) == 1)
-            for (int i = 0; i < 2; i++)
-                if (_stricmp(word, kHudCornerNames[i]) == 0) corner = i;
-        fclose(f);
-    }
-    InterlockedExchange(&g_hudCorner, corner);
-    g_savedHudCorner = corner;
-    if (corner != 0) Log("fps counter: %s (fpspos.txt)", kHudCornerNames[corner]);
-
-    LONG uncapped = 0;                                  // (only exact "uncapped" + optional trailing whitespace = On)
-    f = nullptr;
-    if (HudFilePath("physics.txt", path, sizeof(path)) && (f = FixOpen(path, L"r")) != nullptr) {
-        char buf[64] = { 0 };
-        size_t n = fread(buf, 1, sizeof(buf), f);
-        fclose(f);
-        if (n < sizeof(buf)) {
-            while (n > 0 && (buf[n - 1] == ' ' || buf[n - 1] == '\t' || buf[n - 1] == '\r' || buf[n - 1] == '\n')) n--;
-            if (n == 8 && memcmp(buf, "uncapped", 8) == 0) uncapped = 1;
-        }
-    }
-    InterlockedExchange(&g_uncappedPhysics, uncapped);
-    g_savedUncappedPhysics = uncapped;
-    if (uncapped) Log("physics: uncapped above 60 FPS (physics.txt)");
-}
-
-static void SaveHudSettings() {
-    char path[MAX_PATH];
-    LONG corner = InterlockedCompareExchange(&g_hudCorner, 0, 0);
-    // (a value is marked saved also when its file can't be written, e.g. a read-only folder: not tried every frame)
-    if (corner >= 0 && corner <= 1 && corner != g_savedHudCorner) {
-        g_savedHudCorner = corner;
-        FILE* f = HudFilePath("fpspos.txt", path, sizeof(path)) ? FixOpen(path, L"w") : nullptr;
-        if (f) {
-            fprintf(f, "%s\n", kHudCornerNames[corner]);
-            fclose(f);
-        } else {
-            Log("fps counter: fpspos.txt can't be written");
-        }
-    }
-    LONG uncapped = InterlockedCompareExchange(&g_uncappedPhysics, 0, 0);
-    if ((uncapped == 0 || uncapped == 1) && uncapped != g_savedUncappedPhysics) {
-        g_savedUncappedPhysics = uncapped;
-        FILE* f = HudFilePath("physics.txt", path, sizeof(path)) ? FixOpen(path, L"w") : nullptr;
-        if (f) {
-            fprintf(f, "%s\n", uncapped ? "uncapped" : "capped");
-            fclose(f);
-        } else {
-            Log("physics: physics.txt can't be written");
-        }
-    }
 }
 
 static void LoadRtssCap() {                            // (once a second; see g_rtssCapX100)
@@ -599,7 +528,6 @@ static void PresentPacing(UINT& interval, UINT rawInterval) {
     // live follow is the only deterministic behavior.
     int capFps = 0;
     SaveLastMenuFps();
-    SaveHudSettings();
     int menu = GetMenuSelectedFps();
     if (menu >= 0) capFps = menu;                      // 0 = uncapped (menu)
     else if (g_stickyCapFps > 0) capFps = g_stickyCapFps;   // menu not readable yet
@@ -641,10 +569,9 @@ static void PresentPacing(UINT& interval, UINT rawInterval) {
 // that loop executes only twice, so pushing one value per call would truncate the list. Instead, both call
 // sites (exe+0x333114 and exe+0x333146, guarded by E8 target verification) are redirected to OptListAddHandler,
 // which inserts the entire g_menuFps[] list on the first call and ignores subsequent iterations.
-// The list itself comes from FIX_FOLDER\maxfps_list.txt: the values the MAX FPS option offers (e.g. "30, 60" = only
-// those two). It is read once, at the game's start (DllMain); an edit while the game runs takes effect at the next
-// start. Accepted: 0 (Unlimited) and 30 .. 2000, the same range as maxfps_last.txt; anything else is skipped and
-// logged. No file: the fix writes one with the default list below. No accepted value: the default list.
+// The list itself is the MAX FPS choices line of FIX_FOLDER\settings.txt (LoadSettings, below): the values the MAX FPS
+// option offers (e.g. "30, 60" = only those two). Accepted: 0 (Unlimited) and 30 .. 2000, the same range as
+// maxfps_last.txt; anything else is skipped and logged. No accepted value: the default list below.
 typedef void (*PFN_OptListAdd)(void* vec, int* first, int* last);
 static PFN_OptListAdd g_origOptListAdd = nullptr;
 static const int kDefaultMenuFps[] = { 0, 30, 60, 75, 90, 100, 120, 144, 160, 165, 180, 200, 240, 280, 300, 360,
@@ -664,61 +591,181 @@ static void UseDefaultMenuFps() {
     for (int i = 0; i < g_menuFpsCount; i++) g_menuFps[i] = kDefaultMenuFps[i];
 }
 
+// ---------------- the player's settings: FIX_FOLDER\settings.txt ----------------
+// One file, read once, at the game's start (DllMain, before LoadLastMenuFps). The fix never writes it while it runs and
+// no menu row changes it, so no setting can change by accident during a run; an edit while the game runs takes effect
+// at the next start. Lines are "name = value", '#' or ';' starts a comment, names ignore case, spaces and '_'. A line
+// that is missing or not understood keeps its default, and the log says so:
+//   Uncapped Physics = Off | On          (only On turns it on: g_uncappedPhysics)
+//   FPS Counter      = Left | Right      (the top corner: g_hudCorner)
+//   MAX FPS choices  = 0, 30, 60, ...    (the MAX FPS option's values, see above)
+// No file: the fix writes one, with the defaults or, after an older version, with the values of that version's files
+// (physics.txt, fpspos.txt, maxfps_list.txt, read as it read them), and then removes those files.
+struct FpsChoices { int vals[kMenuFpsMaxCount]; int count, skipped; };
+
+static void AddFpsChoices(FpsChoices& c, char* text) {   // numbers separated by commas or spaces
+    char* next = nullptr;
+    for (char* tok = strtok_s(text, ", \t\r\n", &next); tok; tok = strtok_s(nullptr, ", \t\r\n", &next)) {
+        char* end = nullptr;
+        long v = strtol(tok, &end, 10);
+        if (end == tok || *end != 0 || !(v == 0 || (v >= 30 && v <= 2000))) { c.skipped++; continue; }
+        bool dup = false;
+        for (int i = 0; i < c.count; i++) dup = dup || c.vals[i] == (int)v;
+        if (dup) continue;
+        if (c.count == kMenuFpsMaxCount) { c.skipped++; continue; }
+        c.vals[c.count++] = (int)v;
+    }
+}
+
+static void UseFpsChoices(FpsChoices& c, const char* from) {
+    if (c.skipped) Log("settings: %d MAX FPS choices in %s skipped (not 0 or 30 .. 2000, or past 32 values)", c.skipped, from);
+    if (c.count == 0) { Log("settings: %s has no MAX FPS choice the fix takes: the default list", from); return; }
+    for (int i = 1; i < c.count; i++)                   // (rising, 0 = Unlimited first: the builder sorts it so too)
+        for (int j = i; j > 0 && c.vals[j - 1] > c.vals[j]; j--) { int t = c.vals[j]; c.vals[j] = c.vals[j - 1]; c.vals[j - 1] = t; }
+    for (int i = 0; i < c.count; i++) g_menuFps[i] = c.vals[i];
+    g_menuFpsCount = c.count;
+}
+
+static char* TrimSetting(char* s) {                     // (no blanks at either end)
+    while (*s == ' ' || *s == '\t') s++;
+    char* e = s + strlen(s);
+    while (e > s && (e[-1] == ' ' || e[-1] == '\t' || e[-1] == '\r' || e[-1] == '\n')) *--e = 0;
+    return s;
+}
+
+static bool IsSettingName(const char* s, const char* name) {   // name: lower case, no spaces or '_'
+    for (; *s; s++) {
+        if (*s == ' ' || *s == '\t' || *s == '_') continue;
+        char ch = (*s >= 'A' && *s <= 'Z') ? (char)(*s + 32) : *s;
+        if (ch != *name++) return false;
+    }
+    return *name == 0;
+}
+
+static bool WriteSettings(const char* path, LONG uncapped, LONG corner) {
+    char text[2048];
+    int n = sprintf_s(text,
+        "# Unofficial PC Patch settings. The fix reads this file once, when the game starts:\r\n"
+        "# close the game before you change it. Delete this file to get the defaults back.\r\n"
+        "\r\n"
+        "# Off or On (Off by default). When On, above 60 FPS the physics follow the frame rate, as in the\r\n"
+        "# unmodified game, and the FPS counter turns red while it is in effect. Caps of 60 and below are not affected.\r\n"
+        "Uncapped Physics = %s\r\n"
+        "\r\n"
+        "# Left or Right (Left by default): the top corner the FPS counter sits in. The counter is always shown.\r\n"
+        "FPS Counter = %s\r\n"
+        "\r\n"
+        "# The choices of MAX FPS in the game's Graphics Options, separated by commas (the menu shows them from low\r\n"
+        "# to high): 0 = Unlimited, or any number from 30 to 2000, up to 32 values. Example: 30, 60\r\n"
+        "MAX FPS choices = ",
+        uncapped ? "On" : "Off", corner == kHudRight ? "Right" : "Left");
+    for (int i = 0; n > 0 && i < g_menuFpsCount; i++) {
+        int k = sprintf_s(text + n, sizeof(text) - n, i ? ", %d" : "%d", g_menuFps[i]);
+        n = k > 0 ? n + k : -1;
+    }
+    if (n < 0 || sprintf_s(text + n, sizeof(text) - n, "\r\n") < 0) return false;
+    return FixWriteWhole(path, text, strlen(text));
+}
+
 // Called once from DllMain, before LoadLastMenuFps.
-static void LoadMenuFpsList() {
+static void LoadSettings() {
     UseDefaultMenuFps();
+    LONG uncapped = 0, corner = 0;
     char path[MAX_PATH];
-    if (!HudFilePath("maxfps_list.txt", path, sizeof(path))) return;
-    FILE* f = nullptr;
-    if (GetFileAttributesA(path) == INVALID_FILE_ATTRIBUTES) {
-        if ((f = FixOpen(path, L"w")) != nullptr) {
-            // (text mode: "\n" is written as CR LF; a "\r\n" here would be CR CR LF = a blank line between lines)
-            fputs("# The MAX FPS choices in Graphics Options. The fix reads this file once, when the game starts.\n"
-                  "# Write the values you want, separated by commas. The menu shows them from low to high.\n"
-                  "# 0 = Unlimited, or any number from 30 to 2000. Example: 30, 60\n"
-                  "# Delete this file to get the full list back.\n", f);
-            for (int i = 0; i < g_menuFpsCount; i++) fprintf(f, i ? ", %d" : "%d", g_menuFps[i]);
-            fputs("\n", f);
+    if (!HudFilePath("settings.txt", path, sizeof(path))) return;
+    FILE* f = FixOpen(path, L"r");
+    if (f) {
+        bool seenPhysics = false, seenCounter = false, seenList = false;
+        FpsChoices list = {};
+        char line[1024];
+        int number = 0;
+        while (fgets(line, sizeof(line), f)) {
+            number++;
+            char* cut = strpbrk(line, "#;");            // (a comment to the line's end)
+            if (cut) *cut = 0;
+            char* eq = strchr(line, '=');
+            if (!eq) {
+                if (*TrimSetting(line)) Log("settings: line %d of settings.txt is not \"name = value\", skipped", number);
+                continue;
+            }
+            *eq = 0;
+            char* value = TrimSetting(eq + 1);
+            if (IsSettingName(line, "uncappedphysics")) {
+                seenPhysics = true;
+                if (_stricmp(value, "on") == 0) uncapped = 1;
+                else if (_stricmp(value, "off") != 0) Log("settings: Uncapped Physics = \"%.40s\" is not Off or On: Off", value);
+            } else if (IsSettingName(line, "fpscounter")) {
+                seenCounter = true;
+                if (_stricmp(value, "right") == 0) corner = kHudRight;
+                else if (_stricmp(value, "left") != 0) Log("settings: FPS Counter = \"%.40s\" is not Left or Right: Left", value);
+            } else if (IsSettingName(line, "maxfpschoices")) {
+                seenList = true;
+                AddFpsChoices(list, value);
+            } else {
+                Log("settings: line %d of settings.txt names no setting of the fix (\"%.40s\"), skipped", number, TrimSetting(line));
+            }
+        }
+        fclose(f);
+        if (seenList) UseFpsChoices(list, "settings.txt");
+        if (!seenPhysics) Log("settings: settings.txt has no Uncapped Physics line: Off");
+        if (!seenCounter) Log("settings: settings.txt has no FPS Counter line: Left");
+        if (!seenList) Log("settings: settings.txt has no MAX FPS choices line: the default list");
+    } else if (FixAttributes(path) != INVALID_FILE_ATTRIBUTES) {
+        Log("settings: settings.txt can't be read: the defaults");
+    } else {
+        static const char* const kOld[3] = { "physics.txt", "fpspos.txt", "maxfps_list.txt" };
+        char oldPath[3][MAX_PATH];
+        bool old[3];
+        for (int i = 0; i < 3; i++)
+            old[i] = HudFilePath(kOld[i], oldPath[i], MAX_PATH) && FixAttributes(oldPath[i]) != INVALID_FILE_ATTRIBUTES;
+        if (old[0] && (f = FixOpen(oldPath[0], L"r")) != nullptr) {   // (only exact "uncapped" + trailing blanks = On)
+            char buf[64] = { 0 };
+            size_t n = fread(buf, 1, sizeof(buf), f);
             fclose(f);
-            Log("max fps list: no maxfps_list.txt, the default list (%d values) used and written to it", g_menuFpsCount);
+            if (n < sizeof(buf)) {
+                while (n > 0 && (buf[n - 1] == ' ' || buf[n - 1] == '\t' || buf[n - 1] == '\r' || buf[n - 1] == '\n')) n--;
+                if (n == 8 && memcmp(buf, "uncapped", 8) == 0) uncapped = 1;
+            }
         }
-        return;
-    }
-    if ((f = FixOpen(path, L"r")) == nullptr) { Log("max fps list: maxfps_list.txt can't be read, the default list"); return; }
-    int vals[kMenuFpsMaxCount] = { 0 }, count = 0, skipped = 0, over = 0;
-    char line[512];
-    while (fgets(line, sizeof(line), f)) {
-        char* cut = strpbrk(line, "#;");                // (a comment to the line's end)
-        if (cut) *cut = 0;
-        char* next = nullptr;
-        for (char* tok = strtok_s(line, ", \t\r\n=", &next); tok; tok = strtok_s(nullptr, ", \t\r\n=", &next)) {
-            char* end = nullptr;
-            long v = strtol(tok, &end, 10);
-            if (end == tok || *end != 0 || !(v == 0 || (v >= 30 && v <= 2000))) { skipped++; continue; }
-            bool dup = false;
-            for (int i = 0; i < count; i++) dup = dup || vals[i] == (int)v;
-            if (dup) continue;
-            if (count == kMenuFpsMaxCount) { over++; continue; }
-            vals[count++] = (int)v;
+        if (old[1] && (f = FixOpen(oldPath[1], L"r")) != nullptr) {   // ("top-right" = right, anything else left)
+            char word[32] = { 0 };
+            if (fscanf_s(f, "%31s", word, (unsigned)sizeof(word)) == 1 && _stricmp(word, kHudCornerNames[kHudRight]) == 0)
+                corner = kHudRight;
+            fclose(f);
+        }
+        if (old[2] && (f = FixOpen(oldPath[2], L"r")) != nullptr) {   // (numbers on any line, '#' or ';' comments)
+            FpsChoices list = {};
+            char line[512];
+            while (fgets(line, sizeof(line), f)) {
+                char* cut = strpbrk(line, "#;");
+                if (cut) *cut = 0;
+                AddFpsChoices(list, line);
+            }
+            fclose(f);
+            UseFpsChoices(list, "maxfps_list.txt");
+        }
+        if (WriteSettings(path, uncapped, corner)) {
+            int removed = 0;
+            for (int i = 0; i < 3; i++)
+                if (old[i] && FixDelete(oldPath[i])) removed++;
+            if (old[0] || old[1] || old[2])
+                Log("settings: settings.txt written with the older version's settings (%d of its files removed)", removed);
+            else
+                Log("settings: no settings.txt, written with the defaults");
+        } else {
+            Log("settings: settings.txt can't be written");
         }
     }
-    fclose(f);
-    if (count == 0) {
-        Log("max fps list: maxfps_list.txt holds no value the fix takes (0 or 30 .. 2000), the default list");
-        return;
-    }
-    for (int i = 1; i < count; i++)                     // (rising, 0 = Unlimited first: the builder sorts it so too)
-        for (int j = i; j > 0 && vals[j - 1] > vals[j]; j--) { int t = vals[j]; vals[j] = vals[j - 1]; vals[j - 1] = t; }
+    InterlockedExchange(&g_uncappedPhysics, uncapped);
+    InterlockedExchange(&g_hudCorner, corner);
     char text[256] = { 0 };
-    for (int i = 0; i < count; i++) {
-        g_menuFps[i] = vals[i];
+    for (int i = 0; i < g_menuFpsCount; i++) {
         char t[16];
-        sprintf_s(t, i ? " %d" : "%d", vals[i]);
+        sprintf_s(t, i ? " %d" : "%d", g_menuFps[i]);
         strcat_s(text, t);
     }
-    g_menuFpsCount = count;
-    Log("max fps list: %d values from maxfps_list.txt: %s%s", count, text,
-        skipped || over ? " (some entries skipped: not 0 or 30 .. 2000, or past 32 values)" : "");
+    Log("settings: Uncapped Physics %s, FPS Counter %s, MAX FPS choices %s", uncapped ? "On" : "Off",
+        corner == kHudRight ? "Right" : "Left", text);
 }
 
 // Called once from DllMain right after LoadLastMenuFps: a remembered cap the list no longer has becomes the list's
@@ -832,7 +879,7 @@ static bool InstallMenuValueHook() {
         VirtualProtect(sites[k], 5, old, &old);
         FlushInstructionCache(GetCurrentProcess(), sites[k], 5);
     }
-    Log("menu hook installed: MAX FPS list = %d values (maxfps_list.txt)", g_menuFpsCount);
+    Log("menu hook installed: MAX FPS list = %d values (settings.txt)", g_menuFpsCount);
     return true;
 }
 
@@ -913,8 +960,11 @@ static HRESULT STDMETHODCALLTYPE DetourResizeTarget(IDXGISwapChain* sc, const DX
 }
 
 static HRESULT STDMETHODCALLTYPE DetourSetFullscreenState(IDXGISwapChain* sc, BOOL fullscreen, IDXGIOutput* target) {
-    if (IsGameSwapChain(sc)) Log("SetFullscreenState(%d)", fullscreen ? 1 : 0);
-    return g_realSetFullscreenState(sc, fullscreen, target);
+    if (!IsGameSwapChain(sc)) return g_realSetFullscreenState(sc, fullscreen, target);
+    Log("SetFullscreenState(%d)", fullscreen ? 1 : 0);
+    HRESULT hr = g_realSetFullscreenState(sc, fullscreen, target);
+    g_refreshHz = 0;                                    // (into or out of fullscreen: the monitor's rate can change)
+    return hr;
 }
 
 // (the counter of the STAT line: back-buffer asks by the game, not by the fix or DXGI itself)
@@ -1598,9 +1648,9 @@ static HRESULT STDMETHODCALLTYPE HookCreateSwapChain(IDXGIFactory* self, IUnknow
     if (desc) {
         d = *desc;
         if (d.OutputWindow) { g_gameWindow = d.OutputWindow; g_refreshHz = 0; }
-        // (fullscreen at its own size: that mode's highest rate; windowed: the monitor's current mode's)
-        int hz = !d.Windowed && d.BufferDesc.Width && d.BufferDesc.Height
-                     ? GetMaxRefreshForMode(d.BufferDesc.Width, d.BufferDesc.Height) : GetRefreshHz();
+        // (fullscreen at its own size, or the monitor's if none given: that mode's highest rate; windowed: the rate the
+        // monitor runs at now)
+        int hz = !d.Windowed ? GetMaxRefreshForMode(d.BufferDesc.Width, d.BufferDesc.Height) : GetRefreshHz();
         if (hz > 0 && d.BufferDesc.RefreshRate.Numerator != (UINT)hz) {
             static bool loggedRr = false;
             if (!loggedRr) {
@@ -1631,7 +1681,7 @@ static HRESULT STDMETHODCALLTYPE HookCreateSwapChainForHwnd(IDXGIFactory2* self,
     DXGI_SWAP_CHAIN_FULLSCREEN_DESC fdLocal = {};
     const DXGI_SWAP_CHAIN_FULLSCREEN_DESC* pfd = fd;
     if (fd && !fd->Windowed) {
-        int hz = desc && desc->Width && desc->Height ? GetMaxRefreshForMode(desc->Width, desc->Height) : GetRefreshHz();
+        int hz = desc ? GetMaxRefreshForMode(desc->Width, desc->Height) : GetMaxRefreshForMode(0, 0);
         if (hz > 0) {
             fdLocal = *fd;
             fdLocal.RefreshRate.Numerator = (UINT)hz;
@@ -2102,8 +2152,8 @@ static void InstallMenuValueSpy() {
 #include "drop_shadow_fix.h"     // Crash's round drop shadow kept after a time-trial restart
 #include "tally_jump_fix.h"      // keyboard Jump speeds up the Crash 1 level-end crate drop
 #include "fall_sound_fix.h"      // a looping sound restarted at its own stop ends with the stop (falling wind)
+#include "vfx_model_spawn_fix.h" // newly spawned VFX models run their first update even at dt=0
 #include "sim_tick.h"
-#include "menu_rows.h"           // Uncapped Physics and FPS Counter rows in Graphics Options
 
 // ---------------- deferred hook installation (after Steam DRM decryption) ----------------
 // Steam's wrapper decrypts the executable's .text section at entry (after DllMain returns).
@@ -2138,13 +2188,12 @@ static void LateInstall(const char* from) {
         LeaderboardEntries::Install();
         DropShadowFix::Install();
         TallyJumpFix::Install();
+        VfxModelSpawnFix::Install();    // (Xbox: CVfxDrawModelOperator::update 0x206d90, zero-dt jae at 0x206dca)
         SimTick::Install();             // (its addresses through Exe::AtZ, its engine vcalls through Exe::Slot; Xbox: the
                                         // camera shake's loop and the animation request inlined, hooked at their calls)
         HudSheets::Install();
         CausticSheet::Install();
         SheetLaunch::Start();
-        MenuRows::Install();            // (Xbox: populator 0x7f3d10, vtable slots via Exe::Slot, the inlined helpers
-                                        // done by the fix itself)
         Log("xbox: all patches installed");
         InterlockedExchange(&g_lateState, 2);
         return;
@@ -2165,11 +2214,11 @@ static void LateInstall(const char* from) {
     LeaderboardEntries::Install();
     DropShadowFix::Install();
     TallyJumpFix::Install();
+    VfxModelSpawnFix::Install();
     SimTick::Install();
     HudSheets::Install();
     CausticSheet::Install();
     SheetLaunch::Start();
-    MenuRows::Install();
     InterlockedExchange(&g_lateState, 2);
 }
 
@@ -2213,10 +2262,9 @@ BOOL WINAPI DllMain(HINSTANCE hinst, DWORD reason, LPVOID) {
                 if (s4) *(s4 + 1) = 0;
                 strcat_s(g_lastCapPath, "maxfps_last.txt");
             }
-            LoadMenuFpsList();              // (maxfps_list.txt: the MAX FPS choices, read once here)
+            LoadSettings();                 // (settings.txt: Uncapped Physics, FPS Counter, MAX FPS choices; read once here)
             LoadLastMenuFps();
             FitRememberedFpsToList();
-            LoadHudSettings();
             RaiseTimerResolution();
             NetworkPool::Install();         // installed in DllMain because pools initialize before DXGI factory creation
                                             // (it uses no exe address: the Xbox build's MemoryConfiguration.igz is

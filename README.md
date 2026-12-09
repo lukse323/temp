@@ -14,7 +14,7 @@ Works with the **Steam** version and the **Xbox app / PC Game Pass** version (v1
 
 ## Install
 
-1. Download `crash-nst-fix-v1.0.3.zip` from the [latest release](../../releases/latest).
+1. Download `crash-nst-fix-v1.0.4.zip` from the [latest release](../../releases/latest).
 2. Open the game's folder:
    - **Steam:** in your library, right-click the game, then *Manage* > *Browse local files*.
    - **Xbox app:** `C:\XboxGames\Crash Bandicoot- N. Sane Trilogy\Content` (or the `XboxGames` folder on the drive
@@ -23,26 +23,29 @@ Works with the **Steam** version and the **Xbox app / PC Game Pass** version (v1
 4. Start the game as usual.
 
 The FPS counter in the top-left corner, in the game's own font, means the fix is running. It cannot be turned off, and
-it turns red while **Uncapped Physics** is in effect. The start screen also shows its version (`V1.0.3`) in the
+it turns red while **Uncapped Physics** is in effect. The start screen also shows its version (`V1.0.4`) in the
 bottom-left corner.
 
 ![The start screen with the version and the FPS counter](images/start-screen.jpg)
 
 ## Settings
 
-Everything is set in the game's own *Graphics Options*:
+The fix adds nothing to the game's menus. The game's own **MAX FPS** option in *Graphics Options* now goes above 60
+(Unlimited on first launch). Changes take effect right away and are remembered the next time you play. A RivaTuner
+(RTSS) frame limit works too: the fix treats it like the game's own cap.
 
-![Graphics Options with the MAX FPS, Uncapped Physics and FPS Counter rows](images/graphics-options.jpg)
+Everything else is in one file, `fix\settings.txt`, which the fix writes with the defaults the first time the game
+starts. It is read only when the game starts, so nothing can change during a run: close the game before you edit it.
+Delete it to get the defaults back.
 
-- **MAX FPS** now goes above 60 (Unlimited on first launch). Changes take effect right away and are remembered the next
-  time you play. Its choices come from `fix\maxfps_list.txt`, which the fix writes with the full list (Unlimited,
-  30 ... 720) the first time the game starts. Keep only the values you want (for example `30, 60`) or add up to 32
-  values from 30 to 2000 (0 = Unlimited). The file is read when the game starts.
-- **Uncapped Physics:** Off or On (Off by default). When On, above 60 FPS the physics follow the frame rate, as in the
-  unmodified game, and the FPS counter turns red while it is in effect. Caps of 60 and below are not affected.
-- **FPS Counter:** Left or Right (Left by default), the top corner the counter sits in.
+- **Uncapped Physics:** `Off` or `On` (Off by default). When On, above 60 FPS the physics follow the frame rate, as in
+  the unmodified game, and the FPS counter turns red while it is in effect. Caps of 60 and below are not affected.
+- **FPS Counter:** `Left` or `Right` (Left by default), the top corner the counter sits in.
+- **MAX FPS choices:** the values the MAX FPS option offers (Unlimited, 30 ... 720 by default). Keep only the values you
+  want (for example `30, 60`) or add up to 32 values from 30 to 2000 (0 = Unlimited).
 
-A RivaTuner (RTSS) frame limit works too: the fix treats it like the game's own cap.
+Updating from 1.0.3 or older: the fix moves your settings from `physics.txt`, `fpspos.txt` and `maxfps_list.txt` into
+`settings.txt` and removes those files.
 
 The fix creates the `fix` folder itself the first time the game starts. It holds everything the fix uses: the pictures
 it makes from your own game files, your settings, and its log (`fix.log`: please include it with bug reports).
@@ -99,6 +102,8 @@ every time. Random events are not touched: the game's random numbers work as in 
 - **Reverb:** a RESTART, QUIT or Game Over continue during the death animation no longer loses the level's reverb.
 - **Falling wind:** no longer keeps playing after a fall (for example after spinning into the bats at the start of The
   Lost City).
+- **Tiny Tiger (Crash 2):** the platforms no longer flash white. A new propulsion ring under a platform could be drawn
+  for one frame before the game coloured it; the fix's even frame timing made that happen every second.
 - **Keyboard:** held keys no longer read as released for a moment.
 - **Keyboard:** holding Jump speeds up the boxes at the end of a Crash 1 level, as the controller does.
 - **Options menu:** fast mouse clicks no longer make values skip.
@@ -112,8 +117,8 @@ every time. Random events are not touched: the game's random numbers work as in 
 
 ### Added
 
-- An FPS counter in the game's own font (always shown; turns red while Uncapped Physics is in effect), with the FPS
-  Counter row to put it on the left or right.
+- An FPS counter in the game's own font (always shown; turns red while Uncapped Physics is in effect), on the left or
+  right (`fix\settings.txt`).
 - The version on the start screen, so a screenshot or video shows which version was used.
 
 ## Questions
