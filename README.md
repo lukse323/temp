@@ -14,7 +14,7 @@ Works with the **Steam** version and the **Xbox app / PC Game Pass** version (v1
 
 ## Install
 
-1. Download `crash-nst-fix-v1.0.4.zip` from the [latest release](../../releases/latest).
+1. Download `crash-nst-fix-v1.0.5.zip` from the [latest release](../../releases/latest).
 2. Open the game's folder:
    - **Steam:** in your library, right-click the game, then *Manage* > *Browse local files*.
    - **Xbox app:** `C:\XboxGames\Crash Bandicoot- N. Sane Trilogy\Content` (or the `XboxGames` folder on the drive
@@ -23,7 +23,7 @@ Works with the **Steam** version and the **Xbox app / PC Game Pass** version (v1
 4. Start the game as usual.
 
 The FPS counter in the top-left corner, in the game's own font, means the fix is running. It cannot be turned off, and
-it turns red while **Uncapped Physics** is in effect. The start screen also shows its version (`V1.0.4`) in the
+it turns red while **Uncapped Physics** is in effect. The start screen also shows its version (`V1.0.5`) in the
 bottom-left corner.
 
 ![The start screen with the version and the FPS counter](images/start-screen.jpg)
@@ -33,6 +33,10 @@ bottom-left corner.
 The fix adds nothing to the game's menus. The game's own **MAX FPS** option in *Graphics Options* now goes above 60
 (Unlimited on first launch). Changes take effect right away and are remembered the next time you play. A RivaTuner
 (RTSS) frame limit works too: the fix treats it like the game's own cap.
+
+In your graphics driver (NVIDIA Control Panel or AMD Software), leave Vertical Sync on its default: "Use the 3D
+application setting" (NVIDIA) or "Off, unless application specifies" (AMD). Don't force it On or Off. The game's own
+VSync option does nothing with the fix: MAX FPS decides the frame rate and the timing.
 
 Everything else is in one file, `fix\settings.txt`, which the fix writes with the defaults the first time the game
 starts. It is read only when the game starts, so nothing can change during a run: close the game before you edit it.
@@ -108,8 +112,9 @@ every time. Random events are not touched: the game's random numbers work as in 
 - **Crash 3 pause menu:** its scanline animation keeps its speed at high frame rates and when the frame rate changes
   while paused.
 - **Fullscreen** runs at your monitor's highest refresh rate.
-- **Frame limiter:** caps are held steadily with the fix's own timer even when a cap doesn't evenly divide your
-  monitor's refresh rate.
+- **Frame limiter:** a cap at your monitor's refresh rate (60 on 60 Hz) waits for the monitor, as in the original
+  game, while the game keeps up; a cap that evenly divides it (30 on 60 Hz, 60 on 120 Hz) follows the monitor's own
+  beat, so every picture stays on screen equally long; any other cap is held steadily with the fix's own timer.
 - **Lower input delay:** the game queues at most 1 frame ahead instead of Windows' default of 3.
 
 ### Added

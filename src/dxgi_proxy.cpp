@@ -403,8 +403,9 @@ static int GetRefreshHz() {
     return g_refreshHz;
 }
 
-static void QpcLimitTo(int fps) {
-    if (fps <= 0) return;
+static double QpcLimitTo(int fps) {                    // (returns how long it waited, ms; 0 = the frame was late)
+    if (fps <= 0) return 0.0;
+    double waited = 0.0;
     LARGE_INTEGER now, freq;
     if (!g_qpcFreqCap) { QueryPerformanceFrequency(&freq); g_qpcFreqCap = freq.QuadPart; }
     QueryPerformanceCounter(&now);
@@ -420,6 +421,7 @@ static void QpcLimitTo(int fps) {
         slot = now.QuadPart;
     } else if (now.QuadPart < slot) {
         double remainMs = (double)(slot - now.QuadPart) * 1000.0 / (double)freq.QuadPart;
+        waited = remainMs;
         if (remainMs > 2.0) Sleep((DWORD)(remainMs - 1.5));
         for (;;) {
             QueryPerformanceCounter(&now);
@@ -428,14 +430,66 @@ static void QpcLimitTo(int fps) {
         }
     }
     g_capNextQpc = slot + period;
+    return waited;
+}
+
+#include "vblank_clock.h"       // the game's monitor's beat, for caps that are a whole fraction of its refresh rate
+
+// A cap that is a whole fraction of the refresh rate (n refreshes per picture), paced by the monitor's beat: each
+// present goes half a refresh before the refresh it is meant for, n refreshes after the last picture's, with interval
+// 1, so it lands on that refresh whatever the small delays (in a window the compositor takes it at its next pass; in
+// exclusive fullscreen it flips at that refresh). A frame that comes later presents at once, as with the QPC limiter,
+// and the next one counts from the refresh it lands on. The first picture after the QPC limiter paced goes no earlier
+// than the limiter's next slot, and the limiter's schedule follows the last picture here, so neither switch lets two
+// pictures out at once. False = the beat is not usable (not steady, or faster than the cap): the QPC limiter paces.
+static LONGLONG g_beatTarget = 0;                       // the refresh the last picture was meant for (QPC), 0 = none
+static bool BeatPace(int n, int limitFps) {
+    LONGLONG beat;
+    double period;
+    if (!VblankClock::Get(&beat, &period) || period <= 0.0 ||
+        (double)g_qpcFreqCap / (period * n) > (double)limitFps * 1.002) {
+        g_beatTarget = 0;
+        return false;
+    }
+    LARGE_INTEGER now;
+    QueryPerformanceCounter(&now);
+    const double b = (double)beat, t = (double)now.QuadPart;
+    double target;
+    if (g_beatTarget) {
+        target = b + floor(((double)g_beatTarget - b) / period + 0.5) * period + n * period;
+    } else {
+        const double notBefore = g_capNextQpc && g_capScheduleFps == limitFps ? (double)g_capNextQpc : 0.0;
+        target = b + ceil(((notBefore > t + 0.5 * period ? notBefore : t + 0.5 * period) - b) / period) * period;
+    }
+    const double release = target - 0.5 * period;
+    if (t >= release) {
+        target = b + ceil((t + 0.25 * period - b) / period) * period;   // (lands on the first refresh a quarter away)
+    } else {
+        const LONGLONG releaseQpc = (LONGLONG)release;
+        const double remainMs = (release - t) * 1000.0 / (double)g_qpcFreqCap;
+        if (remainMs > 2.0) Sleep((DWORD)(remainMs - 1.5));
+        for (;;) {
+            QueryPerformanceCounter(&now);
+            if (now.QuadPart >= releaseQpc) break;
+            YieldProcessor();
+        }
+    }
+    g_beatTarget = (LONGLONG)target;
+    QueryPerformanceCounter(&now);
+    g_capNextQpc = now.QuadPart + g_qpcFreqCap / limitFps;   // (the limiter's next slot, if it paces the next one)
+    g_capScheduleFps = limitFps;
+    return true;
 }
 
 static void LogMenuState();
 
 // Pacing: engine requests interval = refresh/fps from the in-game MAX FPS option.
-// Exclusive-fullscreen ignores vblank intervals >1, so every cap is enforced with
-// the QPC limiter and Present gets interval 1, or 0 when the cap is not a whole
-// divisor below the refresh rate (see PresentPacing).
+// Exclusive-fullscreen ignores vblank intervals >1 (and in a window they proved
+// unreliable), so a cap that is a whole fraction of the refresh rate is paced by the
+// monitor's beat (BeatPace) with interval 1, or by the QPC limiter with interval 1
+// while the beat is not usable; any other cap by the QPC limiter with interval 0; a
+// cap AT the refresh rate by vsync, interval 1, as in the unmodified game, while the
+// game keeps up (see PresentPacing).
 // A "sticky" cap survives display-mode switches, which reset the engine interval to
 // 1 (uncapped); explicit uncapped (0) clears it.
 namespace SimTick { static bool LoadHold60(); }   // (a load above 60 runs at 60 FPS: PresentPacing, sim_tick.h)
@@ -470,7 +524,7 @@ static bool UncappedPhysicsActive(LONG cap = -1) {
 // from the left and top, only while the start screen's levels are loaded (the title, the game choice and its menus:
 // sim_tick.h's FrontEnd() sets g_frontEndNow every frame). Never in a level. The font has the digits, the space and
 // A B D E F M O P S T V . for it (hud_font_load.h). The log has the version at start too.
-#define FIX_VERSION "1.0.4"
+#define FIX_VERSION "1.0.5"
 static const char kVersionLine[] = "V" FIX_VERSION;
 static volatile LONG g_frontEndNow = 0;                 // 1 while the start screen's levels are loaded (sim_tick.h)
 
@@ -546,14 +600,106 @@ static void PresentPacing(UINT& interval, UINT rawInterval) {
         static bool toldHold = false;
         if (!toldHold) { toldHold = true; Log("pacing: a load above 60 FPS runs at 60 FPS (its steps' rate), then the cap again"); }
     }
+    // A cap that is a whole fraction of the refresh rate (within 1, as below): n refreshes per picture (BeatPace).
+    int beatN = 0;
+    if (limitFps > 0 && refresh > 0 && limitFps < refresh - 1)
+        for (int k = 2; k <= 32 && !beatN; k++)
+            if (refresh - k * limitFps <= 1 && k * limitFps - refresh <= 1) beatN = k;
+    VblankClock::Want(beatN > 0, refresh);
     if (limitFps > 0) {
+        // A cap at the monitor's refresh rate (within 1: Windows reports a 59.94 Hz mode as 59): one picture per
+        // refresh, paced by the monitor (vsync, interval 1) as in the unmodified game, while the game keeps up. The
+        // QPC limiter's clock never matches the monitor's exactly (a "60 Hz" monitor runs at 59.95 or 60.01), so
+        // pacing with it drifts against the refresh: in a window, every few seconds a picture is shown twice and the
+        // next one skipped (a periodic stutter that RTSS cannot see, as it times the presents); in exclusive
+        // fullscreen the tear line stands almost still and drifts, tearing through a whole level when mid-screen.
+        // While the game cannot keep up, vsync would hold every late frame to the next refresh and cost frame rate
+        // (a heavy level at 144 on a 144 Hz monitor: 97 -> 77 FPS), so then the QPC limiter paces as for any other
+        // cap. Behind = the average gap between presents over 1.2 refreshes (single gaps swing up to two refreshes
+        // under vsync while the game keeps up, so each counts as at most two). Back to vsync after 2 s of frames that
+        // came early (the limiter waited at least a tenth of a refresh); 4, 8, 16 s when it fell behind again within
+        // 10 s of going back (a game at the edge does not switch back and forth). Presents coming faster than the
+        // refresh under vsync (average gap under 0.8 refreshes: vsync forced off outside the game, as a graphics
+        // driver's panel can, or the refresh rate read wrong) would leave the game uncapped, so then the QPC limiter
+        // paces for good (until the refresh rate changes).
+        const bool atRefresh = refresh > 0 && limitFps - refresh <= 1 && refresh - limitFps <= 1;
         static int lastLogged = -1;
-        if (capFps > 0 && capFps != lastLogged) { Log("pacing: %d fps cap (QPC limiter, raw interval %u)", capFps, rawInterval); lastLogged = capFps; }
+        if (capFps > 0 && capFps != lastLogged) {
+            Log(atRefresh ? "pacing: %d fps cap = the refresh rate, paced by vsync while the game keeps up (raw interval %u)"
+                          : "pacing: %d fps cap (QPC limiter, raw interval %u)", capFps, rawInterval);
+            lastLogged = capFps;
+        }
+        if (atRefresh) {
+            static bool vsyncOn = true, ignored = false;
+            static int early = 0, falls = 0, told = 0, seenRefresh = 0;
+            static LONGLONG prev = 0, vsyncSince = 0;
+            static double avgMs = 0.0;
+            if (refresh != seenRefresh) {
+                seenRefresh = refresh;
+                vsyncOn = true;
+                ignored = false;
+                avgMs = 0.0;
+            }
+            LARGE_INTEGER now, freq;
+            QueryPerformanceCounter(&now);
+            QueryPerformanceFrequency(&freq);
+            const double periodMs = 1000.0 / (double)refresh;
+            const double gapMs = prev ? (double)(now.QuadPart - prev) * 1000.0 / (double)freq.QuadPart : periodMs;
+            const LONGLONG last = prev;
+            prev = now.QuadPart;
+            if (vsyncOn) {
+                if (avgMs <= 0.0) avgMs = periodMs;
+                avgMs = avgMs * 0.95 + (gapMs < 2.0 * periodMs ? gapMs : 2.0 * periodMs) * 0.05;
+                if (avgMs < 0.8 * periodMs) {
+                    vsyncOn = false;
+                    ignored = true;
+                    early = 0;
+                    g_capNextQpc = 0;                  // (the limiter's schedule starts at this present)
+                    Log("pacing: presents faster than the refresh under vsync (average %.2f ms): vsync is off outside "
+                        "the game (the graphics driver's panel?) -> QPC limiter for good", avgMs);
+                } else if (avgMs > 1.2 * periodMs) {
+                    vsyncOn = false;
+                    early = 0;
+                    const bool quick = vsyncSince && (double)(now.QuadPart - vsyncSince) < 10.0 * (double)freq.QuadPart;
+                    falls = quick ? (falls < 4 ? falls + 1 : 4) : 1;
+                    // (the limiter's next slot one cap period after the last present: no burst on the switch)
+                    g_capNextQpc = last ? last + freq.QuadPart / limitFps : 0;
+                    g_capScheduleFps = limitFps;
+                    if (told < 20) { told++; Log("pacing: behind the monitor (average %.2f ms) -> QPC limiter", avgMs); }
+                }
+            }
+            if (vsyncOn) {
+                interval = 1;
+                return;
+            }
+            early = QpcLimitTo(limitFps) >= 0.1 * periodMs ? early + 1 : 0;
+            if (!ignored && early >= refresh * (1 << falls)) {
+                vsyncOn = true;
+                avgMs = periodMs;
+                vsyncSince = now.QuadPart;
+                if (told < 20) { told++; Log("pacing: keeping up again -> vsync"); }
+            }
+            interval = 0;
+            return;
+        }
+        const bool beatOn = beatN > 0 && BeatPace(beatN, limitFps);
+        static bool beatWas = false;
+        static int beatTold = 0;
+        if (beatOn != beatWas && beatTold < 40 && (beatOn || beatN > 0)) {
+            beatTold++;
+            if (beatOn) Log("pacing: %d fps = every %d-th refresh, paced by the monitor's beat", limitFps, beatN);
+            else Log("pacing: %d fps paced by the QPC limiter (the monitor's beat not usable)", limitFps);
+        }
+        beatWas = beatOn;
+        if (beatOn) {
+            interval = 1;
+            return;
+        }
         QpcLimitTo(limitFps);
-        // Vsync only suits a cap that is a whole divisor below the refresh rate. At or above the refresh rate (or at
-        // non-divisor caps), a frame that barely misses vblank stalls for an extra refresh on top of the QPC wait,
-        // so let the QPC limiter pace alone with interval 0.
-        bool limiterAlone = refresh > 0 && (limitFps >= refresh || refresh % limitFps != 0);
+        // Vsync only suits a cap that is a whole fraction of the refresh rate. Above the refresh rate (or at other
+        // caps), a frame that barely misses vblank stalls for an extra refresh on top of the QPC wait, so let the
+        // QPC limiter pace alone with interval 0.
+        const bool limiterAlone = refresh > 0 && (limitFps >= refresh || beatN == 0);
         interval = limiterAlone ? 0 : 1;
     } else if (menu == 0) {
         // explicit uncapped: present without vblank sync so the engine can exceed
