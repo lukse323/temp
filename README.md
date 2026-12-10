@@ -111,7 +111,9 @@ every time. Random events are not touched: the game's random numbers work as in 
 - **Makin' Waves:** the rower no longer flips to a wrong pose for one frame when the boat turns around.
 - **Crash 3 pause menu:** its scanline animation keeps its speed at high frame rates and when the frame rate changes
   while paused.
-- **Fullscreen** runs at your monitor's highest refresh rate.
+- **Fullscreen on monitors above 240 Hz:** no more black screen. The game asked Windows to wait 6 or 8 refreshes per
+  picture, more than Windows allows, so no picture was ever shown. Fullscreen also runs at your monitor's highest
+  refresh rate.
 - **Frame limiter:** a cap at your monitor's refresh rate (60 on 60 Hz) waits for the monitor, as in the original
   game, while the game keeps up; a cap that evenly divides it (30 on 60 Hz, 60 on 120 Hz) follows the monitor's own
   beat, so every picture stays on screen equally long; any other cap is held steadily with the fix's own timer.
