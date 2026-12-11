@@ -184,6 +184,34 @@ static bool MakeOnRender(ID3D11Device* dev, const D3D11_TEXTURE2D_DESC& d, const
     *texture = nullptr;
     *view = nullptr;
     if (!dev) return false;
+    static int concurrent = -1;                         // (the driver makes resources beside the game's drawing)
+    if (concurrent < 0) {
+        D3D11_FEATURE_DATA_THREADING th = {};
+        concurrent = SUCCEEDED(dev->CheckFeatureSupport(D3D11_FEATURE_THREADING, &th, sizeof(th))) && th.DriverConcurrentCreates ? 1 : 0;
+        Log("hud sheets: the driver makes resources beside the drawing: %s", concurrent ? "yes" : "no (made in the present hook)");
+    }
+    if (concurrent && !(dev->GetCreationFlags() & D3D11_CREATE_DEVICE_SINGLETHREADED)) {
+        // (a free-threaded device whose driver makes resources concurrently: made here, on the asking thread; in the
+        // present hook the upload of a whole sheet held the render thread at the first level's start, a picture or two late)
+        LARGE_INTEGER t0, t1, f;
+        QueryPerformanceCounter(&t0);
+        bool ok = false;
+        if (SUCCEEDED(dev->CreateTexture2D(&d, parts, texture))) {
+            if (SUCCEEDED(dev->CreateShaderResourceView(*texture, nullptr, view))) ok = true;
+            else { (*texture)->Release(); *texture = nullptr; *view = nullptr; }
+        } else {
+            *texture = nullptr;
+        }
+        QueryPerformanceCounter(&t1);
+        QueryPerformanceFrequency(&f);
+        static int told = 0;
+        if (told < 8) {
+            told++;
+            Log("hud sheets: a %u x %u texture made off the render thread in %.1f ms%s", d.Width, d.Height,
+                (double)(t1.QuadPart - t0.QuadPart) * 1000.0 / (double)f.QuadPart, ok ? "" : " (FAILED)");
+        }
+        return ok;
+    }
     HANDLE done = CreateEventW(nullptr, TRUE, FALSE, nullptr);
     if (!done) return false;
     MakeJob job = { dev, &d, parts, texture, view, done, false };
@@ -195,7 +223,7 @@ static bool MakeOnRender(ID3D11Device* dev, const D3D11_TEXTURE2D_DESC& d, const
     return job.ok;
 }
 
-static void RunMakeJob() {                              // (the present hook)
+static void RunMakeJob() {                              // (the present hook; a single-threaded device only)
     MakeJob* job = (MakeJob*)InterlockedExchangePointer((PVOID volatile*)&makeJob, nullptr);
     if (!job) return;
     if (SUCCEEDED(job->device->CreateTexture2D(job->desc, job->parts, job->texture))) {

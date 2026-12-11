@@ -226,8 +226,8 @@ static BYTE* MakeSheet(const BYTE* pixels, UINT pw, UINT ph, UINT times, UINT co
     const UINT count = 16 * times;
     const float flowScale = (float)res / kBig, flowUnit = unit * 2.0f;          // (stored in px of the 256 px cell)
     unsigned threads = std::thread::hardware_concurrency();
-    threads = threads > 1 ? threads - 1 : 1;
-    if (threads > 8) threads = 8;
+    threads = threads >= 8 ? threads / 4 : 1;               // (a quarter of the logical processors, at most 4:
+    if (threads > 4) threads = 4;                           // the game keeps its own)
 
     // Compute per-pair DIS flow, retime, and sharpen tables in memory across the worker pool
     const size_t cellPx = (size_t)kCell * kCell;
@@ -243,7 +243,7 @@ static BYTE* MakeSheet(const BYTE* pixels, UINT pw, UINT ph, UINT times, UINT co
     {
         auto prepCell = [&](unsigned j0) {
 #ifdef _WINDOWS_
-            SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+            if (j0) SetThreadPriority(GetCurrentThread(), THREAD_MODE_BACKGROUND_BEGIN);   // (an extra thread: CPU, disk, memory below the game)
 #endif
             std::vector<float> lumCell(cellPx);
             std::vector<float> upTmp((size_t)kBig * kCell);
@@ -273,7 +273,7 @@ static BYTE* MakeSheet(const BYTE* pixels, UINT pw, UINT ph, UINT times, UINT co
 
         auto makeFlow = [&](unsigned j0) {
 #ifdef _WINDOWS_
-            SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+            if (j0) SetThreadPriority(GetCurrentThread(), THREAD_MODE_BACKGROUND_BEGIN);   // (an extra thread: CPU, disk, memory below the game)
 #endif
             FlowDis::Workspace flowWs;
             FlowDis::CausticTableWorkspace tableWs;
@@ -307,7 +307,7 @@ static BYTE* MakeSheet(const BYTE* pixels, UINT pw, UINT ph, UINT times, UINT co
     volatile bool failed = false;
     auto work = [&](unsigned j0) {
 #ifdef _WINDOWS_
-        SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+        if (j0) SetThreadPriority(GetCurrentThread(), THREAD_MODE_BACKGROUND_BEGIN);   // (an extra thread: CPU, disk, memory below the game)
 #endif
         const size_t bigFloats = (size_t)kBig * kBig * 3;
         float* A = (float*)malloc(bigFloats * sizeof(float));

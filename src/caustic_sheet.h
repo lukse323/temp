@@ -344,7 +344,7 @@ static bool Create(const BYTE* dds, UINT levels, const size_t* levelAt, UINT w, 
     d.SampleDesc.Count = 1; d.Usage = D3D11_USAGE_IMMUTABLE; d.BindFlags = D3D11_BIND_SHADER_RESOURCE;
     ID3D11Texture2D* t = nullptr;
     ID3D11ShaderResourceView* v = nullptr;
-    if (!HudSheets::MakeOnRender(device, d, parts, &t, &v)) return false;   // (made on the render thread)
+    if (!HudSheets::MakeOnRender(device, d, parts, &t, &v)) return false;   // (off the render thread: see MakeOnRender)
     AcquireSRWLockExclusive(&lock);                 // (the hook and Frame read these under the lock)
     if (sheetView) sheetView->Release();            // (an earlier sheet: a record that still holds it keeps it alive)
     if (sheetTexture) sheetTexture->Release();

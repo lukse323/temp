@@ -101,13 +101,15 @@ static const char* const kReleaseOn[] = { "simtick60.on", "keyboardfix.on", "sou
                                           "dropshadow.on",    // Crash's round drop shadow kept after a time-trial restart
                                           "tallyjump.on",     // keyboard Jump speeds up the Crash 1 level-end crate drop
                                           "fallsoundfix.on",  // a looping sound restarted at its own stop ends with the stop (falling wind)
-                                          "vfxmodelspawn.on" }; // newly spawned VFX models run their first update even at dt=0
+                                          "vfxmodelspawn.on", // newly spawned VFX models run their first update even at dt=0
+                                          "buttonicons.on" };  // a pad Steam had not named when the game asked is asked again
 // Built-in simulation interpolation bitmasks (see sim_tick.h):
 //   kNoFileMask:  interpolated entities, bones, effects, particles, attachments, camera, and audio/timing fixes.
 //   kNoFileMask2: includes HUD fruit/crate sheets (bits 1, 3), vehicle/water/ground bolts (bit 11),
-//                 per-frame visual-data blending (bit 12), box-light sheet timing (bit 13), even pacing (bit 22),
+//                 per-frame visual-data blending (bit 12), box-light sheet timing (bit 13), effect starts on the
+//                 ticks (bit 19), even pacing (bit 22),
 //                 interpolated underwater caustic sheet (bit 24), and camera-space interpolation (bit 31).
-static const UINT32 kNoFileMask = 4294024775u, kNoFileMask2 = 2168979451u;
+static const UINT32 kNoFileMask = 4294024775u, kNoFileMask2 = 2169503739u;
 static DWORD ReleaseFileAttributes(const char* path) {
     const char* name = strrchr(path, '\\');
     name = name ? name + 1 : path;
@@ -388,6 +390,14 @@ static int GetRefreshHz() {
     if (g_refreshHz && now - lookedAt >= 1000) {
         lookedAt = now;
         if (MonitorFromWindow(g_gameWindow, MONITOR_DEFAULTTOPRIMARY) != g_refreshMonitor) g_refreshHz = 0;
+        else {   // (the same monitor at another rate: leaving exclusive fullscreen was once read mid-change, 60 for 480)
+            char device[CCHDEVICENAME + 1];
+            GameMonitor(device, sizeof(device));
+            DEVMODEA cur = {};
+            cur.dmSize = sizeof(cur);
+            if (EnumDisplaySettingsA(device[0] ? device : nullptr, ENUM_CURRENT_SETTINGS, &cur) && cur.dmDisplayFrequency > 1 &&
+                (int)cur.dmDisplayFrequency != g_refreshHz) g_refreshHz = 0;
+        }
     }
     if (!g_refreshHz) {
         char device[CCHDEVICENAME + 1];
@@ -434,6 +444,23 @@ static double QpcLimitTo(int fps) {                    // (returns how long it w
 }
 
 #include "vblank_clock.h"       // the game's monitor's beat, for caps that are a whole fraction of its refresh rate
+
+// The monitor's rhythm for the game's steps at caps of 20..60 (sim_tick.h, even steps). While the monitor paces each
+// picture (vsync at a cap at the refresh rate, the beat at a whole fraction of it, or the beat at every refresh while
+// vsync is forced off outside the game), every picture stays exactly n
+// refreshes, so each step of the game lasts n refreshes of this monitor, not 1/cap of the PC's clock. A "60 Hz"
+// monitor runs at 59.95: with 1/60 steps the game fell a step behind real time every ~20 s and caught up with two
+// steps in one picture (a jump every ~20 s, seen in sideways levels; a tester's report: stutter at 60 Hz only).
+static volatile LONG g_pictureRefreshes = 0;   // n while the monitor paces the pictures (n refreshes each), else 0
+static volatile LONG g_presentOccluded = 0;    // 1 = the last present came back DXGI_STATUS_OCCLUDED (window hidden)
+static bool g_vsyncForcedOff = false;          // vsync found forced off outside the game (cap at the refresh rate)
+static double PictureUnits() {                 // one picture's time on the screen, the game's 8192 Hz units; 0 = none
+    const LONG n = InterlockedCompareExchange(&g_pictureRefreshes, 0, 0);
+    LONGLONG beat;
+    double period;
+    if (n <= 0 || !g_qpcFreqCap || !VblankClock::Get(&beat, &period) || period <= 0.0) return 0.0;
+    return 8192.0 * (double)n * period / (double)g_qpcFreqCap;
+}
 
 // A cap that is a whole fraction of the refresh rate (n refreshes per picture), paced by the monitor's beat: each
 // present goes half a refresh before the refresh it is meant for, n refreshes after the last picture's, with interval
@@ -524,7 +551,7 @@ static bool UncappedPhysicsActive(LONG cap = -1) {
 // from the left and top, only while the start screen's levels are loaded (the title, the game choice and its menus:
 // sim_tick.h's FrontEnd() sets g_frontEndNow every frame). Never in a level. The font has the digits, the space and
 // A B D E F M O P S T V . for it (hud_font_load.h). The log has the version at start too.
-#define FIX_VERSION "1.0.5"
+#define FIX_VERSION "1.0.6"
 static const char kVersionLine[] = "V" FIX_VERSION;
 static volatile LONG g_frontEndNow = 0;                 // 1 while the start screen's levels are loaded (sim_tick.h)
 
@@ -605,7 +632,12 @@ static void PresentPacing(UINT& interval, UINT rawInterval) {
     if (limitFps > 0 && refresh > 0 && limitFps < refresh - 1)
         for (int k = 2; k <= 32 && !beatN; k++)
             if (refresh - k * limitFps <= 1 && k * limitFps - refresh <= 1) beatN = k;
-    VblankClock::Want(beatN > 0, refresh);
+    // (a cap of 20..60 at the refresh rate: the beat is measured too, its period sets the game's steps, PictureUnits)
+    const bool atRefresh = limitFps > 0 && refresh > 0 && limitFps - refresh <= 1 && refresh - limitFps <= 1;
+    VblankClock::Want(beatN > 0 || (atRefresh && (limitFps <= 60 || g_vsyncForcedOff)), refresh);
+    // (stored once, as the pacing returns: the main thread reads it at its frame start while this, on the render
+    // thread, may wait up to a picture's time for the beat)
+    struct PicturesOut { LONG n = 0; ~PicturesOut() { InterlockedExchange(&g_pictureRefreshes, n); } } pictures;
     if (limitFps > 0) {
         // A cap at the monitor's refresh rate (within 1: Windows reports a 59.94 Hz mode as 59): one picture per
         // refresh, paced by the monitor (vsync, interval 1) as in the unmodified game, while the game keeps up. The
@@ -619,10 +651,16 @@ static void PresentPacing(UINT& interval, UINT rawInterval) {
         // under vsync while the game keeps up, so each counts as at most two). Back to vsync after 2 s of frames that
         // came early (the limiter waited at least a tenth of a refresh); 4, 8, 16 s when it fell behind again within
         // 10 s of going back (a game at the edge does not switch back and forth). Presents coming faster than the
-        // refresh under vsync (average gap under 0.8 refreshes: vsync forced off outside the game, as a graphics
-        // driver's panel can, or the refresh rate read wrong) would leave the game uncapped, so then the QPC limiter
-        // paces for good (until the refresh rate changes).
-        const bool atRefresh = refresh > 0 && limitFps - refresh <= 1 && refresh - limitFps <= 1;
+        // refresh under vsync (vsync forced off outside the game, as a graphics driver's panel does with "Off" and with
+        // "Fast", or the refresh rate read wrong) would leave the game uncapped. Counted as presents per half second: two
+        // half seconds in a row over 1.1 x the refresh (an average of the gaps fell for the few presents that come back
+        // to back after a short freeze and left the QPC limiter on for good, whose drift is the 60 Hz stutter); a hidden
+        // or minimized window's presents are not counted. Then the monitor's beat paces every refresh (BeatPace with
+        // n = 1, interval 1): each picture lands on its own refresh as under vsync, in a window and under Fast Sync
+        // alike (in exclusive fullscreen with a true "Off" the tear line stands still), and a mistaken finding costs
+        // nothing; the QPC limiter only while the beat is not usable. Until it is found the QPC limiter stands at 1.5 x
+        // the refresh as a ceiling, used only once presents run 5 ahead of the refresh (a quick frame after a late one
+        // under working vsync is never held back).
         static int lastLogged = -1;
         if (capFps > 0 && capFps != lastLogged) {
             Log(atRefresh ? "pacing: %d fps cap = the refresh rate, paced by vsync while the game keeps up (raw interval %u)"
@@ -630,15 +668,17 @@ static void PresentPacing(UINT& interval, UINT rawInterval) {
             lastLogged = capFps;
         }
         if (atRefresh) {
-            static bool vsyncOn = true, ignored = false;
-            static int early = 0, falls = 0, told = 0, seenRefresh = 0;
-            static LONGLONG prev = 0, vsyncSince = 0;
+            static bool vsyncOn = true;
+            static int early = 0, falls = 0, told = 0, seenRefresh = 0, counted = 0, fastHalves = 0;
+            static LONGLONG prev = 0, vsyncSince = 0, countFrom = 0;
             static double avgMs = 0.0;
             if (refresh != seenRefresh) {
                 seenRefresh = refresh;
                 vsyncOn = true;
-                ignored = false;
+                g_vsyncForcedOff = false;
                 avgMs = 0.0;
+                countFrom = 0;
+                fastHalves = 0;
             }
             LARGE_INTEGER now, freq;
             QueryPerformanceCounter(&now);
@@ -647,19 +687,47 @@ static void PresentPacing(UINT& interval, UINT rawInterval) {
             const double gapMs = prev ? (double)(now.QuadPart - prev) * 1000.0 / (double)freq.QuadPart : periodMs;
             const LONGLONG last = prev;
             prev = now.QuadPart;
+            bool overPace = false;                     // (presents already 5 ahead of the refresh in this half second)
             if (vsyncOn) {
                 if (avgMs <= 0.0) avgMs = periodMs;
                 avgMs = avgMs * 0.95 + (gapMs < 2.0 * periodMs ? gapMs : 2.0 * periodMs) * 0.05;
-                if (avgMs < 0.8 * periodMs) {
+                if (InterlockedCompareExchange(&g_presentOccluded, 0, 0) || (g_gameWindow && IsIconic(g_gameWindow))) {
+                    countFrom = 0;                     // (a hidden or minimized window's presents come back at once)
+                    fastHalves = 0;
+                }
+                bool forcedOff = false;
+                if (!countFrom) {
+                    countFrom = now.QuadPart;
+                    counted = 0;
+                } else {
+                    counted++;
+                    const double span = (double)(now.QuadPart - countFrom) / (double)freq.QuadPart;
+                    overPace = (double)counted > span * (double)refresh + 4.0;
+                    if (span >= 0.5) {
+                        fastHalves = (double)counted > 1.1 * span * (double)refresh + 3.0 ? fastHalves + 1 : 0;
+                        forcedOff = fastHalves >= 2;
+                        if (forcedOff && told < 20) {
+                            told++;
+                            Log("pacing: presents faster than the refresh under vsync (%.1f a second): vsync is off outside "
+                                "the game (the graphics driver's panel?) -> the monitor's beat paces every refresh",
+                                (double)counted / span);
+                        }
+                        countFrom = now.QuadPart;
+                        counted = 0;
+                    }
+                }
+                if (forcedOff) {
                     vsyncOn = false;
-                    ignored = true;
-                    early = 0;
-                    g_capNextQpc = 0;                  // (the limiter's schedule starts at this present)
-                    Log("pacing: presents faster than the refresh under vsync (average %.2f ms): vsync is off outside "
-                        "the game (the graphics driver's panel?) -> QPC limiter for good", avgMs);
+                    g_vsyncForcedOff = true;
+                    countFrom = 0;
+                    fastHalves = 0;
+                    g_beatTarget = 0;                  // (the beat's schedule starts at this present)
+                    g_capNextQpc = 0;
                 } else if (avgMs > 1.2 * periodMs) {
                     vsyncOn = false;
                     early = 0;
+                    countFrom = 0;
+                    fastHalves = 0;
                     const bool quick = vsyncSince && (double)(now.QuadPart - vsyncSince) < 10.0 * (double)freq.QuadPart;
                     falls = quick ? (falls < 4 ? falls + 1 : 4) : 1;
                     // (the limiter's next slot one cap period after the last present: no burst on the switch)
@@ -668,16 +736,32 @@ static void PresentPacing(UINT& interval, UINT rawInterval) {
                     if (told < 20) { told++; Log("pacing: behind the monitor (average %.2f ms) -> QPC limiter", avgMs); }
                 }
             }
+            if (g_vsyncForcedOff) {
+                if (BeatPace(1, limitFps)) {
+                    interval = 1;
+                    pictures.n = 1;
+                } else {
+                    QpcLimitTo(limitFps);
+                    interval = 0;
+                }
+                return;
+            }
             if (vsyncOn) {
+                if (overPace) QpcLimitTo(refresh + refresh / 2);   // (the ceiling, only once presents run ahead)
                 interval = 1;
+                pictures.n = 1;
                 return;
             }
             early = QpcLimitTo(limitFps) >= 0.1 * periodMs ? early + 1 : 0;
-            if (!ignored && early >= refresh * (1 << falls)) {
+            if (early >= refresh * (1 << falls)) {
                 vsyncOn = true;
                 avgMs = periodMs;
                 vsyncSince = now.QuadPart;
+                prev = 0;                              // (the next gap is one under vsync)
                 if (told < 20) { told++; Log("pacing: keeping up again -> vsync"); }
+                interval = 1;
+                pictures.n = 1;
+                return;
             }
             interval = 0;
             return;
@@ -693,6 +777,7 @@ static void PresentPacing(UINT& interval, UINT rawInterval) {
         beatWas = beatOn;
         if (beatOn) {
             interval = 1;
+            pictures.n = beatN;
             return;
         }
         QpcLimitTo(limitFps);
@@ -1642,6 +1727,7 @@ static HRESULT PresentBody(IDXGISwapChain* sc, UINT interval, UINT flags, PFN_Pr
     g_presentTick++;
     if ((g_presentTick & 127) == 0) LogPresentStats(false);
     HRESULT hr = real(sc, interval, flags);
+    InterlockedExchange(&g_presentOccluded, hr == DXGI_STATUS_OCCLUDED ? 1 : 0);
     t_inPresent--;
     return hr;
 }
@@ -1658,6 +1744,7 @@ static HRESULT Present1Body(IDXGISwapChain1* sc1, UINT interval, UINT flags, con
     t_inPresent++;
     DrawHud(sc1);
     HRESULT hr = real(sc1, interval, flags, params);
+    InterlockedExchange(&g_presentOccluded, hr == DXGI_STATUS_OCCLUDED ? 1 : 0);
     t_inPresent--;
     return hr;
 }
@@ -2289,6 +2376,7 @@ static void InstallMenuValueSpy() {
 #include "sound_freeze.h"
 #include "sound_callback.h"       // sound-finished script callbacks on the game's stepped clock
 #include "device_poll.h"         // DirectInput HID scan only on device arrival/removal
+#include "button_icons.h"        // a pad Steam had not named when the game asked is asked again (button icons)
 #include "turn_owner.h"          // same-update turning tie-breaker and deferred turning updates
 #include "lookat_probe.h"        // preserve yaw on vertical look-at directions
 #include "havok_threads.h"       // physics on one thread
@@ -2328,6 +2416,7 @@ static void LateInstall(const char* from) {
         SoundCallback::Install();       // (Xbox: the poll's sound system in r14, the start's in r12)
         FallSoundFix::Install();        // (Xbox: the same bug in 0x21b6d0, its dead-instance path at 0x21b955)
         DevicePoll::Install();
+        ButtonIcons::Install();         // (Xbox: no Steam: logs, installs nothing)
         TurnOwner::Install();           // (Xbox: the claim inlined in the handler's enter 0x327580, finished at 0x327688)
         WalkOrder::Install();           // (Xbox: passes 2 / 3 begin and next inlined in the walk 0x327910: 4 sites)
         LookAtProbe::Install();         // (Xbox: 0x455340)
@@ -2354,6 +2443,7 @@ static void LateInstall(const char* from) {
     SoundCallback::Install();
     FallSoundFix::Install();
     DevicePoll::Install();
+    ButtonIcons::Install();
     TurnOwner::Install();
     WalkOrder::Install();
     LookAtProbe::Install();

@@ -52,6 +52,7 @@
 //          65536  interpolate self-matrix VFX bolts such as the biplane crosshair (BoltTake)
 //         131072  use the engine's 75000 u/s bolt teleport threshold with continuity check (SomewhereElse)
 //         262144  lend the tick frame's interpolated camera to VFX phase 2 (LendTickCameras)
+//         524288  start the effects asked for between ticks on the next tick, as at 60 (Starts / MidEmitters)
 //        4194304  even-step timing (20..60 FPS caps, fixed-step loading, settle after loads/hitches, RTSS caps)
 //       16777216  high-framerate interpolated underwater caustic sheet (caustic_sheet.h)
 //     2147483648  interpolate camera in world space (SLERP rotation + linear position) before rebuilding view/VP
@@ -389,6 +390,45 @@ static EmittersFn realEmitters = nullptr;
 static void Emitters(void* context, bool second) {
     if (drawingOnly && (mask & 524288)) return;
     realEmitters(context, second);
+}
+
+// Effect starts on the ticks (mask2 524288).
+// An effect asked for during a tick waits in its effects context's queue (+0xa8) for the next effects pass, which
+// starts it with 0xaad2a0: once per phase (exe+0xaa5623, right before the timed emitters) and, when an instance asks
+// for one while the instances are updated (+0xa2 set), after that instance together with the timed emitters
+// (exe+0xaafac5 / exe+0xaafad1; 0xaad2a0 clears +0xa2 at 0xaad538). Starting an effect runs its operators' start
+// (vtable +0xf8, called at 0xa2c234 / 0xa2c2d3), and some of them do nothing while the game clock shows paused:
+// CVfxDrawDebrisOperator's (0x2dda00) then makes no pieces and says so, and the effect's debris never appears (the
+// wooden fences of Boulders and Boulder Dash break into flying planks at 60 but vanished above 60); its sibling at
+// 0x2de690 likewise registers nothing. At caps <= 60 every effects pass belongs to a tick. Above 60 the draw-only
+// iterations' passes (Submit) show the clock paused, and the first of them took whatever a tick had asked for after
+// its own pass. Leaving the queue (and the +0xa2 pair) to the next tick starts each effect in a tick's own pass, at
+// the same tick as at 60.
+typedef void (*StartsFn)(void* context, BYTE second);
+static StartsFn realStarts = nullptr;
+static EmittersFn realMidEmitters = nullptr;
+static bool startsHooked = false;        // all three sites are ours (else every call passes through)
+static LONG startsHeld = 0;              // draw-only passes that left an asked-for effect to the next tick
+
+static bool HoldStarts() {
+    return startsHooked && drawingOnly && gated && (mask2 & 524288);
+}
+
+static void Starts(void* context, BYTE second) {
+    if (HoldStarts()) {
+        __try {
+            BYTE* queue = *(BYTE**)((BYTE*)context + 0xa8);
+            if (queue && *(INT32*)(queue + 0x10) > 0) startsHeld++;
+        } __except (EXCEPTION_EXECUTE_HANDLER) {
+        }
+        return;
+    }
+    realStarts(context, second);
+}
+
+static void MidEmitters(void* context, bool second) {
+    if (HoldStarts()) return;                               // (the start this call follows waits for the tick too)
+    realMidEmitters(context, second);
 }
 static UINT32 tickNumber = 1;
 static bool uncappedRan = false;         // gameplay ran on the native path with Uncapped Physics since the last tick
@@ -2119,6 +2159,10 @@ static bool Frame(void* client) {
             Log("sim tick: the visual data blended for %d pictures (%d words in all)", (int)visualBlends, (int)visualWords);
         if (mask & 4096)
             Log("sim tick: effects: %d ticks gave them the rest of a step", (int)effectTicks);
+        if (startsHeld > 0) {
+            Log("sim tick: effect starts: %d passes between ticks left an asked-for effect to the next tick", (int)startsHeld);
+            startsHeld = 0;
+        }
         if (piecesMoved > 0 || skinnedAtTicks > 0 || skinnedInBetween > 0) {
             Log("sim tick: pieces of crates: %d matrices written for a picture's moment; skinned ones: their update ran %d times at ticks, %d in between, bones written %d times",
                 (int)piecesMoved, (int)skinnedAtTicks, (int)skinnedInBetween, (int)skinnedWritten);
@@ -2259,6 +2303,7 @@ static bool Frame(void* client) {
     // The 60 Hz tick path above 60 FPS counts its 136/137 cadence with this same counter.
     static INT64 evenPattern = 0;
     static LONG patternCap = 0, patternStarts = 0;
+    static double evenFrac = 0.0;                           // the part of a clock unit the even steps carry on
     static bool patternLive = false;
     static char patternPath[96] = { 1, 0 };
     if (SoundFreeze::mapStarts != patternStarts || strcmp(patternPath, levelPath) != 0) {
@@ -2270,6 +2315,7 @@ static bool Frame(void* client) {
         patternLive = true;
         evenPattern = 0;
         patternCap = cap;
+        evenFrac = 0.0;
     }
     // Run the first gameplay frame after a load through the fixed-step loading branch even above 60 FPS so the
     // initial update sequence matches the 60 FPS cap path identically.
@@ -2298,11 +2344,12 @@ static bool Frame(void* client) {
             *(float*)(clock + 0x28) = sinceEntry;
         movieCount = 0;                                     // clear cached movies on native frames
         static LONG evenCap = 0;
-        static INT64 evenSteps = 0;
+        static double evenDue = 0.0;                        // the clock units given since the anchor (held to real time)
         static UINT32 evenStart = 0, evenLastT = 0;
         static bool evenRunning = false;
         static LONG evenMapStarts = 0;
         static int evenSettle = 0, evenSettleFrames = 0;
+        static bool evenByBeat = false;
         {   // Fixed-step loading (mask2 bit 22): from each map start (SoundFreeze::mapStarts) through the first
             // unpaused gameplay frame, drive clock+0x28 and clock+0x38 with deterministic whole-unit 1/cap steps
             // (or 1/60 s when running on 60 Hz ticks) so load-time frame jitter does not vary initial spawn state.
@@ -2323,8 +2370,10 @@ static bool Frame(void* client) {
                 // continue the same cadence at every cap.
                 if (patternLive && clock[0x2c] == 0 && cap == patternCap) {
                     double unit = loadEven ? 8192.0 / capExact : kStep;
-                    t = (float)((floor((double)(evenPattern + 1) * unit + 1e-6) - floor((double)evenPattern * unit + 1e-6)) / 8192.0);
+                    const double upTo = floor((double)(evenPattern + 1) * unit + 1e-6);
+                    t = (float)((upTo - floor((double)evenPattern * unit + 1e-6)) / 8192.0);
                     evenPattern++;
+                    evenFrac = (double)evenPattern * unit - upTo;   // (the even steps go on from here)
                 }
                 *(float*)(clock + 0x28) = t;
                 *(float*)(clock + 0x38) = t;
@@ -2343,17 +2392,36 @@ static bool Frame(void* client) {
         // resynchronizing on >8-step hitches). After each load, restart, unpause, or cap change, each frame receives
         // strictly 1 step while re-anchoring to real time until kEvenSettle (10) consecutive frames arrive within
         // 0.5..1.5 steps (or 2 s elapse), preventing post-load OS stutter from shifting spawn physics.
+        // While the monitor paces the pictures (PictureUnits, dxgi_proxy.cpp), a step is one picture's time on the screen
+        // (n refreshes of this monitor as measured, followed as the measurement improves; a lean of at most 0.05 clock
+        // units a step toward real time keeps a hair of error from ever adding up): the game keeps real time and every picture
+        // moves on by the same step, where 1/cap steps fell behind a 59.95 Hz monitor's pictures and caught up with a
+        // double step every ~20 s.
         const int kEvenSettle = 10;
         if (on && clock && (mask2 & 4194304) && cap >= 20 && cap <= 60 && clock[0x2c] == 0 &&
             *(float*)(clock + 0x38) == 0.0f && !front && (!capFromRtss || frameAverage >= 0.95 / capExact)) {
             UINT32 nowT = GameTime();
-            double unit = 8192.0 / capExact;
+            const double capUnit = 8192.0 / capExact;
+            double beatUnit = capFromRtss ? 0.0 : PictureUnits();
+            if (fabs(beatUnit - capUnit) > 0.01 * capUnit) beatUnit = 0.0;   // (not this cap's rhythm)
+            const bool byBeat = beatUnit > 0.0;
             LONG starts = SoundFreeze::mapStarts;
-            if (!evenRunning || cap != evenCap || starts != evenMapStarts) {
+            if (byBeat != evenByBeat) {
+                static int toldUnit = 0;
+                if (toldUnit < 20) {
+                    toldUnit++;
+                    Log(byBeat ? "even steps: a picture's time on the screen, %.3f units (the monitor paces the pictures)"
+                               : "even steps: 1/cap, %.3f units", byBeat ? beatUnit : capUnit);
+                }
+                evenByBeat = byBeat;
+            }
+            const double unit = byBeat ? beatUnit : capUnit;   // (evenDue keeps what was given: the step may change)
+            const bool anew = !evenRunning || cap != evenCap || starts != evenMapStarts;
+            if (anew) {
                 evenRunning = true;
                 evenCap = cap;
                 evenMapStarts = starts;
-                evenSteps = 0;
+                evenDue = 0.0;
                 evenStart = nowT;
                 evenSettle = kEvenSettle;
                 evenSettleFrames = 0;
@@ -2361,11 +2429,11 @@ static bool Frame(void* client) {
                 double frameReal = (double)(UINT32)(nowT - evenLastT);
                 evenSettle = frameReal >= 0.5 * unit && frameReal <= 1.5 * unit ? evenSettle - 1 : kEvenSettle;
                 if (++evenSettleFrames >= 2 * cap) evenSettle = 0;
-                evenStart = nowT - (UINT32)floor((double)evenSteps * unit + 1e-6);   // re-anchored: this frame one step
+                evenStart = nowT - (UINT32)floor(evenDue + 1e-6);   // re-anchored: this frame one step
             }
             evenLastT = nowT;
             double real = (double)(UINT32)(nowT - evenStart);
-            double ahead = real - (double)evenSteps * unit;
+            double ahead = real - evenDue;
             int most = (int)floor(0.1 * capExact + 1e-6);          // (the physics takes at most 0.1 s a frame)
             if (most < 1) most = 1;
             // (0.9 / 1.9: a frame late by one whole step must not leave 0.99999 of it behind by rounding)
@@ -2375,7 +2443,7 @@ static bool Frame(void* client) {
             bool fresh = false;
             if (ahead > 8.0 * unit || ahead < -2.0 * unit) {          // a hitch or a jump in the clock: anew; a hitch's
                 give = ahead > 0.0 ? 1000 : 1;                        // frame takes the most (0.1 s), as the game's own
-                evenSteps = 0;                                        // clamp gives a long frame, and counts as one
+                evenDue = 0.0;                                        // clamp gives a long frame, and counts as one
                 evenStart = nowT;                                     // step of the new count
                 fresh = true;
             }
@@ -2383,12 +2451,21 @@ static bool Frame(void* client) {
             if (cap != patternCap) {
                 patternCap = cap;
                 evenPattern = 0;
+                evenFrac = 0.0;
             }
-            double from = floor((double)evenPattern * unit + 1e-6), to = floor((double)(evenPattern + give) * unit + 1e-6);
-            evenSteps += fresh ? 1 : give;
+            double lean = 0.0;                                       // (while the monitor paces, settled, in step)
+            if (byBeat && evenSettle == 0 && give == 1 && !fresh && fabs(ahead) < 0.5 * unit) {
+                lean = ahead * 0.005;
+                if (lean > 0.05) lean = 0.05;
+                if (lean < -0.05) lean = -0.05;
+            }
+            const double sum = evenFrac + (double)give * (unit + lean);
+            const double given = floor(sum + 1e-6);                  // (whole clock units: 136 or 137 at 60)
+            evenFrac = sum - given;
+            evenDue += fresh ? unit : given;
             evenPattern += give;
-            float fixedEven = (float)((to - from >= 1.0 ? to - from : 1.0) / 8192.0);   // (a hold: one unit, 0 would
-                                                                                         // be "no fixed step")
+            float fixedEven = (float)((given >= 1.0 ? given : 1.0) / 8192.0);   // (a hold: one unit, 0 would be
+                                                                                 // "no fixed step")
             *(float*)(clock + 0x38) = fixedEven;
             *(UINT32*)(clock + 0x10) = nowT;                          // (the clock's own stamp goes on from here)
             keepRunning = realFrame(client);
@@ -2691,6 +2768,46 @@ static void Install() {
         Log("sim tick: the effects' timed emitters can be kept to the ticks (mask 524288)");
     } else {
         Log("sim tick: emitters guard failed (mask 524288 does nothing)");
+    }
+    //   aa5623 / aafac5: call aad2a0 (the effects' update: start the effects asked for); aafad1: call ab1670 after it
+    {
+        static const UINT32 startSites[2] = { 0xaa5623, 0xaafac5 };
+        BYTE* startsStub = stub + 0x340;
+        BYTE* midStub = stub + 0x360;
+        BYTE* midSite = Exe::AtZ(base, 0xaafad1);
+        INT64 midDistance = (INT64)(midStub - (midSite + 5));
+        bool ok = Exe::Calls(base, 0xaafad1, 0xab1670) && midDistance <= 0x7fffffffLL && midDistance >= -0x7fffffffLL - 1;
+        for (int i = 0; i < 2 && ok; i++) {
+            BYTE* site = Exe::AtZ(base, startSites[i]);
+            INT64 distance = (INT64)(startsStub - (site + 5));
+            ok = Exe::Calls(base, startSites[i], 0xaad2a0) && distance <= 0x7fffffffLL && distance >= -0x7fffffffLL - 1;
+        }
+        int patched = 0;
+        if (ok) {
+            startsStub[0] = 0x48; startsStub[1] = 0xB8;     // mov rax, Starts ; jmp rax
+            *(UINT64*)(startsStub + 2) = (UINT64)&Starts;
+            startsStub[10] = 0xFF; startsStub[11] = 0xE0;
+            midStub[0] = 0x48; midStub[1] = 0xB8;           // mov rax, MidEmitters ; jmp rax
+            *(UINT64*)(midStub + 2) = (UINT64)&MidEmitters;
+            midStub[10] = 0xFF; midStub[11] = 0xE0;
+            realStarts = (StartsFn)(Exe::AtZ(base, 0xaad2a0));
+            realMidEmitters = (EmittersFn)(Exe::AtZ(base, 0xab1670));
+            FlushInstructionCache(GetCurrentProcess(), startsStub, 12);
+            FlushInstructionCache(GetCurrentProcess(), midStub, 12);
+            // (the emitters after a start first: held only once all three are ours, see HoldStarts)
+            BYTE* sites[3] = { midSite, Exe::AtZ(base, startSites[0]), Exe::AtZ(base, startSites[1]) };
+            BYTE* stubs[3] = { midStub, startsStub, startsStub };
+            for (int i = 0; i < 3 && patched == i; i++) {
+                if (!VirtualProtect(sites[i], 5, PAGE_EXECUTE_READWRITE, &old)) break;
+                *(INT32*)(sites[i] + 1) = (INT32)(INT64)(stubs[i] - (sites[i] + 5));
+                VirtualProtect(sites[i], 5, old, &discarded);
+                FlushInstructionCache(GetCurrentProcess(), sites[i], 5);
+                patched++;
+            }
+        }
+        startsHooked = patched == 3;
+        if (startsHooked) Log("sim tick: effects asked for between ticks start on the next tick, as at 60 (mask2 524288)");
+        else Log("sim tick: effect starts guard failed (%d of 3 sites; mask2 524288 does nothing)", patched);
     }
     //   aafa96: call aa5680 (the effects' update: one instance)
     BYTE* instanceSite = Exe::AtZ(base, 0xaafa96);

@@ -14,7 +14,7 @@ Works with the **Steam** version and the **Xbox app / PC Game Pass** version (v1
 
 ## Install
 
-1. Download `crash-nst-fix-v1.0.5.zip` from the [latest release](../../releases/latest).
+1. Download `crash-nst-fix-v1.0.6.zip` from the [latest release](../../releases/latest).
 2. Open the game's folder:
    - **Steam:** in your library, right-click the game, then *Manage* > *Browse local files*.
    - **Xbox app:** `C:\XboxGames\Crash Bandicoot- N. Sane Trilogy\Content` (or the `XboxGames` folder on the drive
@@ -23,7 +23,7 @@ Works with the **Steam** version and the **Xbox app / PC Game Pass** version (v1
 4. Start the game as usual.
 
 The FPS counter in the top-left corner, in the game's own font, means the fix is running. It cannot be turned off, and
-it turns red while **Uncapped Physics** is in effect. The start screen also shows its version (`V1.0.5`) in the
+it turns red while **Uncapped Physics** is in effect. The start screen also shows its version (`V1.0.6`) in the
 bottom-left corner.
 
 ![The start screen with the version and the FPS counter](images/start-screen.jpg)
@@ -59,6 +59,8 @@ it makes from your own game files, your settings, and its log (`fix.log`: please
   drawn between two states the game really computed (nothing is predicted). So the game plays exactly as it does at 60,
   physics and glitches included, while everything on screen moves smoothly: the camera (including screen shake),
   characters, cutscenes, broken crates, effects, water and wind, vehicles, the HUD, fog and lighting changes.
+- Things the game breaks at the end of a step fall apart as at 60, for example the wooden fences in Boulders and
+  Boulder Dash (Crash 1), whose planks went missing.
 - Plane, jet ski and other vehicle levels start the same way every time.
 - While a level loads, the game runs at 60, then goes back to your cap when gameplay starts.
 
@@ -66,8 +68,8 @@ it makes from your own game files, your settings, and its log (`fix.log`: please
 
 - The HUD's spinning fruit and "?" crate, and the moving light patterns on the sea floor (Under Pressure, Deep
   Trouble), are short flipbooks that jumped from picture to picture. The fix adds pictures in between, made on your PC
-  from the game's own files when the game starts (only the first time, a few seconds in the background), so they move
-  smoothly. The crate's short pause once per turn is gone too. Nothing from the game comes with the fix: the pictures
+  from the game's own files when the game starts (only the first time, a few seconds in the background at low
+  priority, so the game doesn't stutter meanwhile), so they move smoothly. The crate's short pause once per turn is gone too. Nothing from the game comes with the fix: the pictures
   are made from your own game files.
 
 ### 30 to 60 FPS
@@ -115,6 +117,10 @@ every time. Random events are not touched: the game's random numbers work as in 
 - **Frame limiter:** a cap at your monitor's refresh rate (60 on 60 Hz) waits for the monitor, as in the original
   game, while the game keeps up; a cap that evenly divides it (30 on 60 Hz, 60 on 120 Hz) follows the monitor's own
   beat, so every picture stays on screen equally long; any other cap is held steadily with the fix's own timer.
+  The timing stays in step with the monitor over long sessions, after switching between window and fullscreen, and
+  when the driver forces VSync off.
+- **PlayStation controllers (Steam):** the game asks Steam only once which controller is plugged in; if Steam had not
+  named it yet, the game showed Xbox button prompts for the whole session. The fix asks again until Steam answers.
 - **Lower input delay:** the game queues at most 1 frame ahead instead of Windows' default of 3.
 
 ### Added

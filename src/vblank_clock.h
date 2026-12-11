@@ -5,7 +5,7 @@
 // every ~20 s). The unmodified game asks DXGI for "every n-th refresh" (sync interval n), but that is unreliable here:
 // 60 on 120 Hz with interval 2 skipped pictures and slipped more, 120 on 480 Hz with interval 4 ran at 98 FPS.
 // So a thread of the fix waits for each vertical blank of the game's monitor (D3DKMTWaitForVerticalBlankEvent, as a
-// browser does for its own frames), measures the refresh period over the last ~500 refreshes and keeps a smoothed
+// browser does for its own frames), measures the refresh period over the last ~8.5 s of refreshes and keeps a smoothed
 // time of the beat; PresentPacing (BeatPace) then lets each present go half a refresh before the refresh it is meant
 // for, n refreshes after the one before, and presents it with interval 1, so it lands on that refresh.
 // The beat is used only while it is steady (the wake-up times within a sixth of a refresh of the grid, the period
@@ -13,8 +13,9 @@
 // cap allows (refresh / n at most 0.2 % above the cap): a variable-refresh monitor (G-Sync / FreeSync) has no steady
 // beat while the game sets its pace, and there the QPC limiter is exactly right. The measurement starts afresh when
 // the reported rate changes (exclusive fullscreen switches the monitor's mode: 480 -> 120 Hz would otherwise read as
-// 480 Hz with three wake-ups in four missed). Not steady, not found, or the cap not a whole fraction: the QPC limiter,
-// as before.
+// 480 Hz with three wake-ups in four missed), and when the lock is lost: 20 wake-ups in a row off the grid (the wake-up
+// timing stepped by about half a refresh: the grid would never catch it) or 1 s without a steady beat. Not steady, not
+// found, or the cap not a whole fraction: the QPC limiter, as before.
 namespace VblankClock {
 
 typedef UINT KmtHandle;
@@ -51,14 +52,17 @@ static DWORD WINAPI Loop(void*) {
         return 0;
     }
     SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);   // (its wake-up time is the measurement)
-    const int kRing = 512;
-    static double ringT[kRing];
-    static LONGLONG ringM[kRing];
+    const int kMaxRing = 4800;                        // (the ring: ~8.5 s of refreshes, 512 at 60 Hz, 4080 at 480 Hz)
+    const int kEnds = 16;                             // (the period between the means of its 16 oldest and 16 newest)
+    static double ringT[kMaxRing];
+    static LONGLONG ringM[kMaxRing];
+    int ring = 512;
     char opened[CCHDEVICENAME + 1] = "\x01";   // (no monitor yet)
     KmtHandle adapter = 0;
     UINT source = 0;
     int count = 0, head = 0, told = 0;
     double pred = 0.0, period = 0.0, errSq = 0.0, skips = 0.0, measuredNominal = 0.0;
+    int offGrid = 0, unsteady = 0;
     LONGLONG m = 0;
     bool wasSteady = false;
     for (;;) {
@@ -105,6 +109,11 @@ static DWORD WINAPI Loop(void*) {
         }
         KmtWaitVblank w = { adapter, 0, source };
         if (waitBlank(&w) != 0) {
+            AcquireSRWLockExclusive(&lock);
+            steady = false;                            // (no beat while it cannot be read)
+            ReleaseSRWLockExclusive(&lock);
+            count = 0;
+            wasSteady = false;
             if (adapter) { KmtCloseAdapter c = { adapter }; close(&c); adapter = 0; }
             strcpy_s(opened, "\x01");                  // (open it again)
             Sleep(100);
@@ -114,7 +123,10 @@ static DWORD WINAPI Loop(void*) {
         QueryPerformanceCounter(&now);
         const double t = (double)now.QuadPart;
         if (count == 0) {
-            pred = t; period = nominal; errSq = 0.0; skips = 0.0; m = 0;
+            pred = t; period = nominal; errSq = 0.0; skips = 0.0; m = 0; offGrid = 0; unsteady = 0;
+            ring = (int)(8.5 * (double)g_qpcFreqCap / nominal);
+            if (ring < 512) ring = 512;
+            if (ring > kMaxRing) ring = kMaxRing;
             ringT[0] = t; ringM[0] = 0; head = 1; count = 1;
             continue;
         }
@@ -123,16 +135,25 @@ static DWORD WINAPI Loop(void*) {
         const double predicted = pred + k * period;
         const double err = t - predicted;
         m += (LONGLONG)k;
-        skips = skips * 0.97 + (k > 1.0 ? 0.03 : 0.0);        if (fabs(err) < 0.4 * period) {               // (a wake-up far off the grid is not used)
+        skips = skips * 0.97 + (k > 1.0 ? 0.03 : 0.0);
+        if (fabs(err) < 0.4 * period) {               // (a wake-up far off the grid is not used)
+            offGrid = 0;
             pred = predicted + 0.1 * err;
             ringT[head] = t; ringM[head] = m;
-            head = (head + 1) % kRing;
-            if (count < kRing) count++;
-            const int oldest = count < kRing ? 0 : head;
-            const int newest = (head + kRing - 1) % kRing;
-            if (ringM[newest] > ringM[oldest] && count >= 60)
-                period = (ringT[newest] - ringT[oldest]) / (double)(ringM[newest] - ringM[oldest]);
+            head = (head + 1) % ring;
+            if (count < ring) count++;
+            if (count >= 60) {                         // (the means of both ends: one late wake-up moves it 16 x less)
+                const int oldest = count < ring ? 0 : head, ends = count >= 4 * kEnds ? kEnds : 1;
+                double t0 = 0.0, t1 = 0.0, m0 = 0.0, m1 = 0.0;
+                for (int i = 0; i < ends; i++) {
+                    const int a = (oldest + i) % ring, z = (head + ring - 1 - i) % ring;
+                    t0 += ringT[a]; m0 += (double)ringM[a];
+                    t1 += ringT[z]; m1 += (double)ringM[z];
+                }
+                if (m1 > m0) period = (t1 - t0) / (m1 - m0);
+            }
         } else {
+            offGrid++;
             pred = predicted;
         }
         errSq = errSq * 0.97 + (err * err < period * period ? err * err : period * period) * 0.03;
@@ -145,16 +166,23 @@ static DWORD WINAPI Loop(void*) {
                 period * 1000.0 / (double)g_qpcFreqCap, rms * 1000.0 / (double)g_qpcFreqCap, skips * 100.0);
         }
         wasSteady = nowSteady;
+        unsteady = nowSteady ? 0 : unsteady + 1;
+        if (offGrid >= 20 || (count >= 120 && (double)unsteady * period > (double)g_qpcFreqCap)) {
+            count = 0;                                 // (the lock is lost: measure afresh)
+            wasSteady = false;
+            if (told < 40) { told++; Log("vblank clock: lock lost, measuring afresh"); }
+        }
         AcquireSRWLockExclusive(&lock);
         beatQpc = (LONGLONG)pred;
         periodQpc = period;
-        steady = nowSteady;
+        steady = nowSteady && count > 0;
         ReleaseSRWLockExclusive(&lock);
     }
 }
 
-// Each present: on = the cap is a whole fraction of the refresh rate (the beat would pace it). Starts the thread the
-// first time; the monitor is looked up once a second.
+// Each present: on = the cap is a whole fraction of the refresh rate (the beat would pace it), or a cap of 20..60 at
+// the refresh rate (its period sets the game's steps). Starts the thread the first time; the monitor is looked up once
+// a second.
 static void Want(bool on, int refresh) {
     if (!on) {
         if (InterlockedCompareExchange(&wanted, 0, 0)) InterlockedExchange(&wanted, 0);

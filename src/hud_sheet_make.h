@@ -268,13 +268,13 @@ static BYTE* MakeSheet(const BYTE* pixels, UINT pw, UINT ph, UINT used, UINT ori
     const UINT count = used * times + 1;
     const float flowScale = (float)res / big, flowUnit = unit * 2.0f;     // (stored in px of the original cell)
     unsigned threads = std::thread::hardware_concurrency();
-    threads = threads > 1 ? threads - 1 : 1;
-    if (threads > 8) threads = 8;
+    threads = threads >= 8 ? threads / 4 : 1;               // (a quarter of the logical processors, at most 4:
+    if (threads > 4) threads = 4;                           // the game keeps its own)
     if (threads > used) threads = used;
     volatile bool failed = false;
     auto work = [&](unsigned j) {
 #ifdef _WINDOWS_
-        SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+        if (j) SetThreadPriority(GetCurrentThread(), THREAD_MODE_BACKGROUND_BEGIN);   // (an extra thread: CPU, disk, memory below the game)
 #endif
         const size_t bigFloats = (size_t)big * big * 4;
         float* A = (float*)malloc(bigFloats * sizeof(float));

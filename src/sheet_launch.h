@@ -127,7 +127,7 @@ static bool MakeCausticFromPak(const wchar_t* archivesDir, const char* outDir, b
 static volatile LONG started = 0;
 
 static DWORD WINAPI Worker(LPVOID) {
-    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+    SetThreadPriority(GetCurrentThread(), THREAD_MODE_BACKGROUND_BEGIN);   // (CPU, disk, memory below the game)
     wchar_t archivesDir[MAX_PATH] = L"";
     DWORD n = GetModuleFileNameW(nullptr, archivesDir, MAX_PATH);
     wchar_t* slash = n && n < MAX_PATH ? wcsrchr(archivesDir, L'\\') : nullptr;
