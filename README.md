@@ -102,6 +102,12 @@ every time. Random events are not touched: the game's random numbers work as in 
 - **Time trials:** Crash's round shadow no longer disappears after a RESTART.
 - **Stutter with some USB devices, such as microphones:** the game no longer scans every USB input device 10 times a
   second, only when a device is plugged in or removed.
+- **Short freezes when a sound device comes or goes** (a webcam's microphone dropping out and back, a headset plugged
+  into a controller, a monitor's HDMI sound turning on): the game rebuilt its whole sound output each time, with no
+  picture for up to a tenth of a second. It now does that only when Windows' default playback device changes, so the
+  sound still follows you to new headphones.
+- **Start screen:** the short freeze when the start screen appears is half as long (a wait loop checked only every
+  1/30 s).
 - **Reverb:** a RESTART, QUIT or Game Over continue during the death animation no longer loses the level's reverb.
 - **Falling wind:** no longer keeps playing after a fall (for example after spinning into the bats at the start of The
   Lost City).

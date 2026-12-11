@@ -2376,6 +2376,8 @@ static void InstallMenuValueSpy() {
 #include "sound_freeze.h"
 #include "sound_callback.h"       // sound-finished script callbacks on the game's stepped clock
 #include "device_poll.h"         // DirectInput HID scan only on device arrival/removal
+#include "sound_device_fix.h"     // sound output made again only when the default playback device changes
+#include "title_wait.h"           // the start screen's wait loop checks every 1 ms, not every 1/30 s
 #include "button_icons.h"        // a pad Steam had not named when the game asked is asked again (button icons)
 #include "turn_owner.h"          // same-update turning tie-breaker and deferred turning updates
 #include "lookat_probe.h"        // preserve yaw on vertical look-at directions
@@ -2416,6 +2418,8 @@ static void LateInstall(const char* from) {
         SoundCallback::Install();       // (Xbox: the poll's sound system in r14, the start's in r12)
         FallSoundFix::Install();        // (Xbox: the same bug in 0x21b6d0, its dead-instance path at 0x21b955)
         DevicePoll::Install();
+        SoundDeviceFix::Install();      // (Xbox: the check 0xe8ecd0, import slots 0x137ead0 / 0x137eaf0)
+        TitleWait::Install();           // (Xbox: the loop 0x19c5c0, its load 0x19c729)
         ButtonIcons::Install();         // (Xbox: no Steam: logs, installs nothing)
         TurnOwner::Install();           // (Xbox: the claim inlined in the handler's enter 0x327580, finished at 0x327688)
         WalkOrder::Install();           // (Xbox: passes 2 / 3 begin and next inlined in the walk 0x327910: 4 sites)
@@ -2443,6 +2447,8 @@ static void LateInstall(const char* from) {
     SoundCallback::Install();
     FallSoundFix::Install();
     DevicePoll::Install();
+    SoundDeviceFix::Install();
+    TitleWait::Install();
     ButtonIcons::Install();
     TurnOwner::Install();
     WalkOrder::Install();
