@@ -12,6 +12,7 @@
 #include <dxgi1_2.h>
 #include <dxgi1_3.h>
 #include <dxgi1_4.h>    // (IDXGISwapChain3: the ResizeBuffers1 detour)
+#include <dxgi1_5.h>    // (IDXGIFactory5: whether Windows lets a flip-model swap chain tear)
 #include <d3d11_1.h>
 #include "hud_font_load.h"   // the FPS counter's font, made at start from the game's own PAK (no game art here)
 #include "hud_shaders.h" // compiled D3D11 shaders for the FPS counter (built from hud_shaders.hlsl)
@@ -463,12 +464,15 @@ static double PictureUnits() {                 // one picture's time on the scre
 }
 
 // A cap that is a whole fraction of the refresh rate (n refreshes per picture), paced by the monitor's beat: each
-// present goes half a refresh before the refresh it is meant for, n refreshes after the last picture's, with interval
-// 1, so it lands on that refresh whatever the small delays (in a window the compositor takes it at its next pass; in
-// exclusive fullscreen it flips at that refresh). A frame that comes later presents at once, as with the QPC limiter,
-// and the next one counts from the refresh it lands on. The first picture after the QPC limiter paced goes no earlier
-// than the limiter's next slot, and the limiter's schedule follows the last picture here, so neither switch lets two
-// pictures out at once. False = the beat is not usable (not steady, or faster than the cap): the QPC limiter paces.
+// present goes a tenth of a refresh after the refresh before the one it is meant for (n refreshes after the last
+// picture's), with interval 1, so the picture is ready well before that refresh and lands on it: in borderless and
+// exclusive fullscreen it flips there; in a window the compositor composes as soon as a picture is ready and makes
+// that refresh only with a picture ready early enough (with the present half a refresh before the refresh, the ready
+// moment fell right on that limit: 50 on 100 Hz, 18 pictures in 20 s a refresh early or late; none from here). A
+// frame that comes later presents at once, as with the QPC limiter, and the next one counts from the refresh it lands
+// on. The first picture after the QPC limiter paced goes no earlier than the limiter's next slot, and the limiter's
+// schedule follows the last picture here, so neither switch lets two pictures out at once. False = the beat is not
+// usable (not steady, or faster than the cap): the QPC limiter paces.
 static LONGLONG g_beatTarget = 0;                       // the refresh the last picture was meant for (QPC), 0 = none
 static bool BeatPace(int n, int limitFps) {
     LONGLONG beat;
@@ -488,7 +492,7 @@ static bool BeatPace(int n, int limitFps) {
         const double notBefore = g_capNextQpc && g_capScheduleFps == limitFps ? (double)g_capNextQpc : 0.0;
         target = b + ceil(((notBefore > t + 0.5 * period ? notBefore : t + 0.5 * period) - b) / period) * period;
     }
-    const double release = target - 0.5 * period;
+    const double release = target - 0.9 * period;          // (a tenth of a refresh after the refresh before it)
     if (t >= release) {
         target = b + ceil((t + 0.25 * period - b) / period) * period;   // (lands on the first refresh a quarter away)
     } else {
@@ -551,7 +555,7 @@ static bool UncappedPhysicsActive(LONG cap = -1) {
 // from the left and top, only while the start screen's levels are loaded (the title, the game choice and its menus:
 // sim_tick.h's FrontEnd() sets g_frontEndNow every frame). Never in a level. The font has the digits, the space and
 // A B D E F M O P S T V . for it (hud_font_load.h). The log has the version at start too.
-#define FIX_VERSION "1.0.6"
+#define FIX_VERSION "1.0.7"
 static const char kVersionLine[] = "V" FIX_VERSION;
 static volatile LONG g_frontEndNow = 0;                 // 1 while the start screen's levels are loaded (sim_tick.h)
 
@@ -652,10 +656,12 @@ static void PresentPacing(UINT& interval, UINT rawInterval) {
         // came early (the limiter waited at least a tenth of a refresh); 4, 8, 16 s when it fell behind again within
         // 10 s of going back (a game at the edge does not switch back and forth). Presents coming faster than the
         // refresh under vsync (vsync forced off outside the game, as a graphics driver's panel does with "Off" and with
-        // "Fast", or the refresh rate read wrong) would leave the game uncapped. Counted as presents per half second: two
-        // half seconds in a row over 1.1 x the refresh (an average of the gaps fell for the few presents that come back
-        // to back after a short freeze and left the QPC limiter on for good, whose drift is the 60 Hz stutter); a hidden
-        // or minimized window's presents are not counted. Then the monitor's beat paces every refresh (BeatPace with
+        // "Fast", in a window always: there the flip model's presents are not held to the refresh at all, or the refresh
+        // rate read wrong) would leave the game uncapped. Counted as presents per second: two seconds in a row over 1.02
+        // x the refresh + 3, more than vsync ever lets through (an average of the gaps fell for the few presents that
+        // come back to back after a short freeze and left the QPC limiter on for good, whose drift is the 60 Hz
+        // stutter; per half second over 1.1 x missed a game that made 144-164 a second at 144 Hz in a window: 385
+        // pictures never shown in 20 s); a hidden or minimized window's presents are not counted. Then the monitor's beat paces every refresh (BeatPace with
         // n = 1, interval 1): each picture lands on its own refresh as under vsync, in a window and under Fast Sync
         // alike (in exclusive fullscreen with a true "Off" the tear line stands still), and a mistaken finding costs
         // nothing; the QPC limiter only while the beat is not usable. Until it is found the QPC limiter stands at 1.5 x
@@ -669,7 +675,7 @@ static void PresentPacing(UINT& interval, UINT rawInterval) {
         }
         if (atRefresh) {
             static bool vsyncOn = true;
-            static int early = 0, falls = 0, told = 0, seenRefresh = 0, counted = 0, fastHalves = 0;
+            static int early = 0, falls = 0, told = 0, seenRefresh = 0, counted = 0, fastSeconds = 0;
             static LONGLONG prev = 0, vsyncSince = 0, countFrom = 0;
             static double avgMs = 0.0;
             if (refresh != seenRefresh) {
@@ -678,7 +684,7 @@ static void PresentPacing(UINT& interval, UINT rawInterval) {
                 g_vsyncForcedOff = false;
                 avgMs = 0.0;
                 countFrom = 0;
-                fastHalves = 0;
+                fastSeconds = 0;
             }
             LARGE_INTEGER now, freq;
             QueryPerformanceCounter(&now);
@@ -687,13 +693,13 @@ static void PresentPacing(UINT& interval, UINT rawInterval) {
             const double gapMs = prev ? (double)(now.QuadPart - prev) * 1000.0 / (double)freq.QuadPart : periodMs;
             const LONGLONG last = prev;
             prev = now.QuadPart;
-            bool overPace = false;                     // (presents already 5 ahead of the refresh in this half second)
+            bool overPace = false;                     // (presents already 5 ahead of the refresh in this second)
             if (vsyncOn) {
                 if (avgMs <= 0.0) avgMs = periodMs;
                 avgMs = avgMs * 0.95 + (gapMs < 2.0 * periodMs ? gapMs : 2.0 * periodMs) * 0.05;
                 if (InterlockedCompareExchange(&g_presentOccluded, 0, 0) || (g_gameWindow && IsIconic(g_gameWindow))) {
                     countFrom = 0;                     // (a hidden or minimized window's presents come back at once)
-                    fastHalves = 0;
+                    fastSeconds = 0;
                 }
                 bool forcedOff = false;
                 if (!countFrom) {
@@ -703,9 +709,9 @@ static void PresentPacing(UINT& interval, UINT rawInterval) {
                     counted++;
                     const double span = (double)(now.QuadPart - countFrom) / (double)freq.QuadPart;
                     overPace = (double)counted > span * (double)refresh + 4.0;
-                    if (span >= 0.5) {
-                        fastHalves = (double)counted > 1.1 * span * (double)refresh + 3.0 ? fastHalves + 1 : 0;
-                        forcedOff = fastHalves >= 2;
+                    if (span >= 1.0) {
+                        fastSeconds = (double)counted > 1.02 * span * (double)refresh + 3.0 ? fastSeconds + 1 : 0;
+                        forcedOff = fastSeconds >= 2;
                         if (forcedOff && told < 20) {
                             told++;
                             Log("pacing: presents faster than the refresh under vsync (%.1f a second): vsync is off outside "
@@ -720,14 +726,14 @@ static void PresentPacing(UINT& interval, UINT rawInterval) {
                     vsyncOn = false;
                     g_vsyncForcedOff = true;
                     countFrom = 0;
-                    fastHalves = 0;
+                    fastSeconds = 0;
                     g_beatTarget = 0;                  // (the beat's schedule starts at this present)
                     g_capNextQpc = 0;
                 } else if (avgMs > 1.2 * periodMs) {
                     vsyncOn = false;
                     early = 0;
                     countFrom = 0;
-                    fastHalves = 0;
+                    fastSeconds = 0;
                     const bool quick = vsyncSince && (double)(now.QuadPart - vsyncSince) < 10.0 * (double)freq.QuadPart;
                     falls = quick ? (falls < 4 ? falls + 1 : 4) : 1;
                     // (the limiter's next slot one cap period after the last present: no burst on the switch)
@@ -1143,6 +1149,46 @@ static thread_local int t_inResize = 0;
 
 static bool IsGameSwapChain(void* sc) { return sc && sc == g_gameSc; }
 
+// The game's swap chain in the flip model. The game makes an old blt-model swap chain (DISCARD, 1 buffer in a window).
+// Windows turns it into a flip chain behind the game's back, and on that one a present with vsync blocked about two
+// refreshes on every second picture and not at all on the next: the game's frames started in pairs (1 ms apart, then
+// 13 ms). Every picture still got its own refresh, but above 60 the motion follows each frame's start time, so the
+// pictures moved unevenly (a tester's report at 165 Hz; measured on a 144 Hz monitor: motion off by more than a quarter
+// refresh in every picture at 144 FPS borderless, in none with the flip model, at every cap and window mode tried).
+// So the fix makes the game's swap chain in the flip model itself: FLIP_DISCARD, 2 buffers, and the tearing flag where
+// Windows has it, so a present with interval 0 outside exclusive fullscreen (uncapped, a cap that is no whole fraction
+// of the refresh rate, VSync off) tears as the game's own swap chain did, instead of waiting for the compositor.
+// ResizeBuffers keeps both. A format the flip model cannot take, or multisampling, keeps the game's own swap chain, and
+// so does a flip-model swap chain that cannot be made (the log says so).
+static UINT g_flipBuffers = 0;                  // 2 once the game's swap chain is made in the flip model, else 0
+static UINT g_flipFlags = 0;                    // the flags it was made with (ResizeBuffers keeps the tearing flag)
+static bool g_flipTearing = false;              // the swap chain has the tearing flag
+static volatile LONG g_flipExclusive = 0;       // 1 in exclusive fullscreen (a present there takes no tearing flag)
+static const UINT kFlipBuffers = 2;
+
+static bool FlipFormatOk(DXGI_FORMAT f, UINT samples) {
+    return samples == 1 && (f == DXGI_FORMAT_R8G8B8A8_UNORM || f == DXGI_FORMAT_B8G8R8A8_UNORM ||
+                            f == DXGI_FORMAT_R16G16B16A16_FLOAT || f == DXGI_FORMAT_R10G10B10A2_UNORM);
+}
+
+static bool TearingSupported(IUnknown* factory) {
+    BOOL tearing = FALSE;
+    IDXGIFactory5* f5 = nullptr;
+    if (factory && SUCCEEDED(factory->QueryInterface(__uuidof(IDXGIFactory5), (void**)&f5)) && f5) {
+        if (FAILED(f5->CheckFeatureSupport(DXGI_FEATURE_PRESENT_ALLOW_TEARING, &tearing, sizeof(tearing)))) tearing = FALSE;
+        f5->Release();
+    }
+    return tearing != FALSE;
+}
+
+// (a present: the tearing flag for interval 0 outside exclusive fullscreen)
+static UINT FlipPresentFlags(UINT interval, UINT flags) {
+    if (g_flipBuffers && g_flipTearing && interval == 0 && !(flags & DXGI_PRESENT_TEST) &&
+        !InterlockedCompareExchange(&g_flipExclusive, 0, 0))
+        flags |= DXGI_PRESENT_ALLOW_TEARING;
+    return flags;
+}
+
 // A detour made and switched on (MinHook started the first time), or a line in the log saying why not. The
 // trampoline is written to *original by MH_CreateHook before the detour is switched on.
 static SRWLOCK g_detourLock = SRWLOCK_INIT;
@@ -1194,6 +1240,8 @@ static HRESULT STDMETHODCALLTYPE DetourSetFullscreenState(IDXGISwapChain* sc, BO
     if (!IsGameSwapChain(sc)) return g_realSetFullscreenState(sc, fullscreen, target);
     Log("SetFullscreenState(%d)", fullscreen ? 1 : 0);
     HRESULT hr = g_realSetFullscreenState(sc, fullscreen, target);
+    BOOL now = FALSE;
+    if (SUCCEEDED(sc->GetFullscreenState(&now, nullptr))) InterlockedExchange(&g_flipExclusive, now ? 1 : 0);
     g_refreshHz = 0;                                    // (into or out of fullscreen: the monitor's rate can change)
     return hr;
 }
@@ -1321,8 +1369,10 @@ static ID3D11RenderTargetView* GetTargetView(ID3D11Texture2D* tex) {
     return view;
 }
 
-// Set IDXGIDevice1 maximum frame latency to 1 (bitblt swap chains default to 3 queued frames) to minimize
-// present-to-display latency.
+// Set IDXGIDevice1 maximum frame latency to 1 (DXGI's default is 3). On the flip model (the fix's swap chain, above)
+// the default let vsync queue three pictures: from a frame's start to the screen 47 ms at 60 Hz borderless and 66 in a
+// window, against 33 and 50 in the unmodified game; with 1 exactly the unmodified game's. Near the GPU's limit 1 costs
+// frame rate (a full-size window in a heavy level at 144 on a GTX 970: 136 FPS instead of 144).
 static void ApplyMaxFrameLatency(IDXGIDevice* dxgiDev) {
     static bool applied = false;
     if (applied || !dxgiDev) return;
@@ -1726,7 +1776,12 @@ static HRESULT PresentBody(IDXGISwapChain* sc, UINT interval, UINT flags, PFN_Pr
     g_prevPresent = now;
     g_presentTick++;
     if ((g_presentTick & 127) == 0) LogPresentStats(false);
-    HRESULT hr = real(sc, interval, flags);
+    const UINT presentFlags = FlipPresentFlags(interval, flags);
+    HRESULT hr = real(sc, interval, presentFlags);
+    if (hr == DXGI_ERROR_INVALID_CALL && presentFlags != flags) {   // (exclusive fullscreen the fix did not see)
+        InterlockedExchange(&g_flipExclusive, 1);
+        hr = real(sc, interval, flags);
+    }
     InterlockedExchange(&g_presentOccluded, hr == DXGI_STATUS_OCCLUDED ? 1 : 0);
     t_inPresent--;
     return hr;
@@ -1743,7 +1798,12 @@ static HRESULT Present1Body(IDXGISwapChain1* sc1, UINT interval, UINT flags, con
     PresentPacing(interval, raw);
     t_inPresent++;
     DrawHud(sc1);
-    HRESULT hr = real(sc1, interval, flags, params);
+    const UINT presentFlags = FlipPresentFlags(interval, flags);
+    HRESULT hr = real(sc1, interval, presentFlags, params);
+    if (hr == DXGI_ERROR_INVALID_CALL && presentFlags != flags) {   // (exclusive fullscreen the fix did not see)
+        InterlockedExchange(&g_flipExclusive, 1);
+        hr = real(sc1, interval, flags, params);
+    }
     InterlockedExchange(&g_presentOccluded, hr == DXGI_STATUS_OCCLUDED ? 1 : 0);
     t_inPresent--;
     return hr;
@@ -1793,6 +1853,10 @@ static HRESULT STDMETHODCALLTYPE DetourResizeBuffers(IDXGISwapChain* sc, UINT n,
     if (!IsGameSwapChain(sc) || t_inResize) return g_realResizeBuffers(sc, n, w, h, f, fl);
     ReleaseHud();
     g_hudInitTried = false;
+    if (g_flipBuffers) {                                // (the flip model's buffer count and tearing flag stay)
+        n = g_flipBuffers;
+        fl = (fl & ~(UINT)DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING) | (g_flipFlags & (UINT)DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING);
+    }
     t_inResize++;
     HRESULT hr = g_realResizeBuffers(sc, n, w, h, f, fl);
     t_inResize--;
@@ -1805,6 +1869,10 @@ static HRESULT STDMETHODCALLTYPE DetourResizeBuffers1(IDXGISwapChain3* sc3, UINT
     if (!IsGameSwapChain(sc3) || t_inResize) return g_realResizeBuffers1(sc3, n, w, h, f, fl, mask, queues);
     ReleaseHud();
     g_hudInitTried = false;
+    if (g_flipBuffers) {                                // (the flip model's buffer count and tearing flag stay)
+        n = g_flipBuffers;
+        fl = (fl & ~(UINT)DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING) | (g_flipFlags & (UINT)DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING);
+    }
     t_inResize++;
     HRESULT hr = g_realResizeBuffers1(sc3, n, w, h, f, fl, mask, queues);
     t_inResize--;
@@ -1896,8 +1964,30 @@ static HRESULT STDMETHODCALLTYPE HookCreateSwapChain(IDXGIFactory* self, IUnknow
         }
         pd = &d;
     }
+    // (the game's swap chain, the first made: in the flip model, see g_flipBuffers)
+    const bool flip = desc && !g_swapChainHooked && FlipFormatOk(d.BufferDesc.Format, d.SampleDesc.Count);
+    DXGI_SWAP_CHAIN_DESC game = d;
+    if (flip) {
+        g_flipTearing = TearingSupported(self);
+        d.SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD;
+        d.BufferCount = kFlipBuffers;
+        if (g_flipTearing) d.Flags |= DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING;
+    }
     t_inCreate++;
     HRESULT hr = g_realCreateSwapChain(self, dev, pd, out);
+    if (flip) {
+        if (SUCCEEDED(hr)) {
+            g_flipBuffers = kFlipBuffers;
+            g_flipFlags = d.Flags;
+            InterlockedExchange(&g_flipExclusive, d.Windowed ? 0 : 1);
+            Log("swap chain: made in the flip model (game's: effect %u, %u buffers), %u buffers, tearing %d",
+                game.SwapEffect, game.BufferCount, d.BufferCount, g_flipTearing ? 1 : 0);
+        } else {
+            Log("swap chain: the flip model refused (hr 0x%08lx): the game's own", (unsigned long)hr);
+            d = game;
+            hr = g_realCreateSwapChain(self, dev, pd, out);
+        }
+    }
     t_inCreate--;
     if (SUCCEEDED(hr) && out && *out) HookSwapchain(*out);
     return hr;
@@ -1922,8 +2012,30 @@ static HRESULT STDMETHODCALLTYPE HookCreateSwapChainForHwnd(IDXGIFactory2* self,
             pfd = &fdLocal;
         }
     }
+    const bool flip = desc && !g_swapChainHooked && FlipFormatOk(d.Format, d.SampleDesc.Count) &&
+                      d.Scaling != DXGI_SCALING_NONE;
+    DXGI_SWAP_CHAIN_DESC1 game = d;
+    if (flip) {
+        g_flipTearing = TearingSupported(self);
+        d.SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD;
+        d.BufferCount = kFlipBuffers;
+        if (g_flipTearing) d.Flags |= DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING;
+    }
     t_inCreate++;
     HRESULT hr = g_realCreateSwapChainForHwnd(self, dev, hwnd, pd, pfd, o, out);
+    if (flip) {
+        if (SUCCEEDED(hr)) {
+            g_flipBuffers = kFlipBuffers;
+            g_flipFlags = d.Flags;
+            InterlockedExchange(&g_flipExclusive, (pfd && !pfd->Windowed) ? 1 : 0);
+            Log("swap chain: made in the flip model (game's: effect %u, %u buffers), %u buffers, tearing %d",
+                game.SwapEffect, game.BufferCount, d.BufferCount, g_flipTearing ? 1 : 0);
+        } else {
+            Log("swap chain: the flip model refused (hr 0x%08lx): the game's own", (unsigned long)hr);
+            d = game;
+            hr = g_realCreateSwapChainForHwnd(self, dev, hwnd, pd, pfd, o, out);
+        }
+    }
     t_inCreate--;
     if (SUCCEEDED(hr) && out && *out) HookSwapchain(*out);
     return hr;

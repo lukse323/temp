@@ -14,7 +14,7 @@ Works with the **Steam** version and the **Xbox app / PC Game Pass** version (v1
 
 ## Install
 
-1. Download `crash-nst-fix-v1.0.6.zip` from the [latest release](../../releases/latest).
+1. Download `crash-nst-fix-v1.0.7.zip` from the [latest release](../../releases/latest).
 2. Open the game's folder:
    - **Steam:** in your library, right-click the game, then *Manage* > *Browse local files*.
    - **Xbox app:** `C:\XboxGames\Crash Bandicoot- N. Sane Trilogy\Content` (or the `XboxGames` folder on the drive
@@ -23,7 +23,7 @@ Works with the **Steam** version and the **Xbox app / PC Game Pass** version (v1
 4. Start the game as usual.
 
 The FPS counter in the top-left corner, in the game's own font, means the fix is running. It cannot be turned off, and
-it turns red while **Uncapped Physics** is in effect. The start screen also shows its version (`V1.0.6`) in the
+it turns red while **Uncapped Physics** is in effect. The start screen also shows its version (`V1.0.7`) in the
 bottom-left corner.
 
 ![The start screen with the version and the FPS counter](images/start-screen.jpg)
@@ -37,6 +37,10 @@ The fix adds nothing to the game's menus. The game's own **MAX FPS** option in *
 In your graphics driver (NVIDIA Control Panel or AMD Software), leave Vertical Sync on its default: "Use the 3D
 application setting" (NVIDIA) or "Off, unless application specifies" (AMD). Don't force it On or Off. The game's own
 VSync option does nothing with the fix: MAX FPS decides the frame rate and the timing.
+
+With a second monitor that runs at a higher refresh rate than the game's monitor, Windows times every window by the
+faster monitor and drops some of the game's pictures in windowed mode (the original game too). Play in *Windowed
+Fullscreen* or *Fullscreen* there.
 
 Everything else is in one file, `fix\settings.txt`, which the fix writes with the defaults the first time the game
 starts. It is read only when the game starts, so nothing can change during a run: close the game before you edit it.
@@ -120,6 +124,10 @@ every time. Random events are not touched: the game's random numbers work as in 
 - **Crash 3 pause menu:** its scanline animation keeps its speed at high frame rates and when the frame rate changes
   while paused.
 - **Fullscreen:** no more black screen on monitors above 240 Hz, and it runs at your monitor's highest refresh rate.
+- **Uneven motion at a cap equal to the refresh rate** (144 on 144 Hz, 165 on 165 Hz): the game hands its pictures to
+  Windows the old way, with one buffer, and waiting for the monitor then made its frames start in uneven pairs. Every
+  picture was still shown, but above 60 the motion stepped. The fix now makes the game's swap chain in Windows' modern
+  flip model with two buffers, so every wait is even; the input delay stays the original game's.
 - **Frame limiter:** a cap at your monitor's refresh rate (60 on 60 Hz) waits for the monitor, as in the original
   game, while the game keeps up; a cap that evenly divides it (30 on 60 Hz, 60 on 120 Hz) follows the monitor's own
   beat, so every picture stays on screen equally long; any other cap is held steadily with the fix's own timer.

@@ -3,11 +3,14 @@
 // matches the monitor's exactly (a "60 Hz" monitor runs at 59.95 or 60.01), so with it the presents drift against the
 // refreshes and every so often a picture stays one refresh more or less (30 on a 59.95 Hz monitor: a pair of slips
 // every ~20 s). The unmodified game asks DXGI for "every n-th refresh" (sync interval n), but that is unreliable here:
-// 60 on 120 Hz with interval 2 skipped pictures and slipped more, 120 on 480 Hz with interval 4 ran at 98 FPS.
+// 60 on 120 Hz with interval 2 skipped pictures and slipped more, 120 on 480 Hz with interval 4 ran at 98 FPS. Again
+// on the flip-model swap chain: interval 2 even only in borderless and exclusive fullscreen, 3 and 4 there held each
+// picture 5 refreshes, and a window ignores any interval above 1.
 // So a thread of the fix waits for each vertical blank of the game's monitor (D3DKMTWaitForVerticalBlankEvent, as a
 // browser does for its own frames), measures the refresh period over the last ~8.5 s of refreshes and keeps a smoothed
-// time of the beat; PresentPacing (BeatPace) then lets each present go half a refresh before the refresh it is meant
-// for, n refreshes after the one before, and presents it with interval 1, so it lands on that refresh.
+// time of the beat; PresentPacing (BeatPace) then lets each present go a tenth of a refresh after the refresh before
+// the one it is meant for, n refreshes after the one before, and presents it with interval 1, so it lands on that
+// refresh.
 // The beat is used only while it is steady (the wake-up times within a sixth of a refresh of the grid, the period
 // within 3 % of the rate Windows reports, at most one wake-up in ten missing a refresh) and not faster than n x the
 // cap allows (refresh / n at most 0.2 % above the cap): a variable-refresh monitor (G-Sync / FreeSync) has no steady
