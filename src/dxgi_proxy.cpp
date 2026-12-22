@@ -555,7 +555,7 @@ static bool UncappedPhysicsActive(LONG cap = -1) {
 // from the left and top, only while the start screen's levels are loaded (the title, the game choice and its menus:
 // sim_tick.h's FrontEnd() sets g_frontEndNow every frame). Never in a level. The font has the digits, the space and
 // A B D E F M O P S T V . for it (hud_font_load.h). The log has the version at start too.
-#define FIX_VERSION "1.0.7"
+#define FIX_VERSION "1.0.8"
 static const char kVersionLine[] = "V" FIX_VERSION;
 static volatile LONG g_frontEndNow = 0;                 // 1 while the start screen's levels are loaded (sim_tick.h)
 
@@ -1594,6 +1594,21 @@ static void BuildHudFont(float scale) {
     free(pixels);
 }
 
+// Where the game puts its picture in a back buffer of w x h: the whole of it when its shape is within 0.01 of 16:9,
+// otherwise the largest 16:9 picture, centred. The same arithmetic as the game's own (exe+0xb91672..0xb916fc: float,
+// the results cut to whole pixels), so the edges are the same to the pixel.
+static void GamePicture(int w, int h, int* x, int* y, int* pictureW, int* pictureH) {
+    const float wanted = 1.7777778f, shape = (float)w / (float)(h > 0 ? h : 1);
+    *pictureW = w;
+    *pictureH = h;
+    if (fabs((double)shape - (double)wanted) > (double)0.01f) {
+        if (wanted > shape) *pictureH = (int)((float)w / wanted);
+        else *pictureW = (int)((float)h * wanted);
+    }
+    if (*pictureW < 1 || *pictureH < 1) { *pictureW = w; *pictureH = h; }
+    *x = (w - *pictureW) / 2;
+    *y = (h - *pictureH) / 2;
+}
 static void DrawHud(IDXGISwapChain* sc) {
     if (!g_qpcFreq.QuadPart) QueryPerformanceFrequency(&g_qpcFreq);
     LARGE_INTEGER now; QueryPerformanceCounter(&now);
@@ -1626,7 +1641,11 @@ static void DrawHud(IDXGISwapChain* sc) {
     // At 1440p, top-left places the left edge at x=14 and ink top at y=8 (glyph ink spans source rows 13..87).
     // Top right preserves the same edge-to-ink margin, anchored on the final glyph's ink. On the start screen the
     // version line goes in the bottom-left corner, whichever corner the counter is in.
-    const float W = (float)bd.Width, H = (float)bd.Height;
+    // In a window that is not 16:9 the game fits a 16:9 picture into the middle and leaves the rest black: the counter
+    // belongs in the picture, so it is laid out on the picture's size and drawn through a viewport over the picture.
+    int pictureX, pictureY, pictureW, pictureH;
+    GamePicture((int)bd.Width, (int)bd.Height, &pictureX, &pictureY, &pictureW, &pictureH);
+    const float W = (float)pictureW, H = (float)pictureH;
     float k = H / 1440.0f, scale = kHudFontScale * k;
     if (fabsf(scale - g_fontBuiltScale) > 0.0005f) BuildHudFont(scale);
     if (!g_fontView) return;
@@ -1707,7 +1726,7 @@ static void DrawHud(IDXGISwapChain* sc) {
     g_hudCtx->VSSetShader(g_hudVS, nullptr, 0);
     g_hudCtx->PSSetShader(g_hudPS, nullptr, 0);
     g_hudCtx->PSSetSamplers(0, 1, &g_hudSampler);
-    const D3D11_VIEWPORT vp = { 0.0f, 0.0f, W, H, 0.0f, 1.0f };
+    const D3D11_VIEWPORT vp = { (float)pictureX, (float)pictureY, W, H, 0.0f, 1.0f };
     g_hudCtx->RSSetViewports(1, &vp);
     g_hudCtx->RSSetState(g_hudRaster);
     g_hudCtx->OMSetBlendState(g_hudBlend, nullptr, 0xffffffff);
@@ -1813,14 +1832,66 @@ static HRESULT STDMETHODCALLTYPE DetourPresent1(IDXGISwapChain1* sc1, UINT inter
     return Present1Body(sc1, interval, flags, params, g_realPresent1);
 }
 
+// Release cached back-buffer RTVs before ResizeBuffers.
+static void LogResize(const char* what, UINT n, UINT w, UINT h, DXGI_FORMAT f, UINT fl, HRESULT hr) {
+    static volatile LONG logged = 0;
+    if (InterlockedIncrement(&logged) <= 32)
+        Log("%s: buffers %u, %ux%u format %u flags 0x%x -> hr 0x%08lx", what, n,
+            w, h, (unsigned)f, fl, (unsigned long)hr);
+}
+// real: DXGI's ResizeBuffers as the caller reaches it (the detour's trampoline or, on the Xbox build, the game's swap
+// chain's own table entry). It fails while anything still holds a back buffer, and the game then crashes at its next
+// present (its view of the back buffer is gone): so the counter's views must be let go in every call.
+static HRESULT ResizeBody(IDXGISwapChain* sc, UINT n, UINT w, UINT h, DXGI_FORMAT f, UINT fl, PFN_ResizeBuffers real) {
+    if (!IsGameSwapChain(sc) || t_inResize) return real(sc, n, w, h, f, fl);
+    ReleaseHud();
+    g_hudInitTried = false;
+    if (g_flipBuffers) {                                // (the flip model's buffer count and tearing flag stay)
+        n = g_flipBuffers;
+        fl = (fl & ~(UINT)DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING) | (g_flipFlags & (UINT)DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING);
+    }
+    t_inResize++;
+    HRESULT hr = real(sc, n, w, h, f, fl);
+    t_inResize--;
+    g_refreshHz = 0;                                    // (a mode or monitor change: read again)
+    LogResize("ResizeBuffers", n, w, h, f, fl, hr);
+    return hr;
+}
+static HRESULT STDMETHODCALLTYPE DetourResizeBuffers(IDXGISwapChain* sc, UINT n, UINT w, UINT h, DXGI_FORMAT f, UINT fl) {
+    return ResizeBody(sc, n, w, h, f, fl, g_realResizeBuffers);
+}
+static HRESULT Resize1Body(IDXGISwapChain3* sc3, UINT n, UINT w, UINT h, DXGI_FORMAT f, UINT fl, const UINT* mask,
+                           IUnknown* const* queues, PFN_ResizeBuffers1 real) {
+    if (!IsGameSwapChain(sc3) || t_inResize) return real(sc3, n, w, h, f, fl, mask, queues);
+    ReleaseHud();
+    g_hudInitTried = false;
+    if (g_flipBuffers) {                                // (the flip model's buffer count and tearing flag stay)
+        n = g_flipBuffers;
+        fl = (fl & ~(UINT)DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING) | (g_flipFlags & (UINT)DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING);
+    }
+    t_inResize++;
+    HRESULT hr = real(sc3, n, w, h, f, fl, mask, queues);
+    t_inResize--;
+    g_refreshHz = 0;                                    // (a mode or monitor change: read again)
+    LogResize("ResizeBuffers1", n, w, h, f, fl, hr);
+    return hr;
+}
+static HRESULT STDMETHODCALLTYPE DetourResizeBuffers1(IDXGISwapChain3* sc3, UINT n, UINT w, UINT h, DXGI_FORMAT f, UINT fl,
+                                                      const UINT* mask, IUnknown* const* queues) {
+    return Resize1Body(sc3, n, w, h, f, fl, mask, queues, g_realResizeBuffers1);
+}
+
 // ---------------- the game's swap chain's own table (Xbox build) ----------------
 // On the Xbox build, RivaTuner (RTSSHooks64.dll) hooks DXGI's Present after the fix, replaces the fix's detour jump with
 // its own, and its call of the "original" runs DXGI's unhooked code: after the first frame the game's presents no
 // longer reach the fix (no counter, no cap), and RTSS re-hooks if the fix puts its detour back in front. (On Steam RTSS
-// hooks first and the fix's detour goes on top.) So on the Xbox build the game's swap chain gets a table of its own: a
-// copy of DXGI's with Present and Present1 replaced by the fix's, which then call the original table's entries (with
-// whatever hooks DXGI's code has, RTSS's included). Only this object's table pointer changes; DXGI's code and table are
-// only read. The MinHook detours stay (t_inPresent keeps the work to once per present).
+// hooks first and the fix's detour goes on top.) It does the same to ResizeBuffers, during the first one: the second
+// change of the window's size or the resolution went past the fix, failed on the counter's views and crashed the game
+// (exe+0xb76b58, the game's present without its view). So on the Xbox build the game's swap chain gets a table of its
+// own: a copy of DXGI's with Present, Present1, ResizeBuffers and ResizeBuffers1 replaced by the fix's, which then call
+// the original table's entries (with whatever hooks DXGI's code has, RTSS's included). Only this object's table pointer
+// changes; DXGI's code and table are only read. The MinHook detours stay (t_inPresent and t_inResize keep the work to
+// once per call).
 static PFN_Present g_tablePresent = nullptr;
 static PFN_Present1 g_tablePresent1 = nullptr;
 static HRESULT STDMETHODCALLTYPE TablePresent(IDXGISwapChain* sc, UINT interval, UINT flags) {
@@ -1828,6 +1899,15 @@ static HRESULT STDMETHODCALLTYPE TablePresent(IDXGISwapChain* sc, UINT interval,
 }
 static HRESULT STDMETHODCALLTYPE TablePresent1(IDXGISwapChain1* sc1, UINT interval, UINT flags, const DXGI_PRESENT_PARAMETERS* params) {
     return Present1Body(sc1, interval, flags, params, g_tablePresent1);
+}
+static PFN_ResizeBuffers g_tableResizeBuffers = nullptr;
+static PFN_ResizeBuffers1 g_tableResizeBuffers1 = nullptr;
+static HRESULT STDMETHODCALLTYPE TableResizeBuffers(IDXGISwapChain* sc, UINT n, UINT w, UINT h, DXGI_FORMAT f, UINT fl) {
+    return ResizeBody(sc, n, w, h, f, fl, g_tableResizeBuffers);
+}
+static HRESULT STDMETHODCALLTYPE TableResizeBuffers1(IDXGISwapChain3* sc3, UINT n, UINT w, UINT h, DXGI_FORMAT f, UINT fl,
+                                                     const UINT* mask, IUnknown* const* queues) {
+    return Resize1Body(sc3, n, w, h, f, fl, mask, queues, g_tableResizeBuffers1);
 }
 static void OwnPresentTable(IDXGISwapChain* sc) {
     static void* own[41];                                       // (IDXGISwapChain4's 41 entries: no more to read)
@@ -1837,48 +1917,13 @@ static void OwnPresentTable(IDXGISwapChain* sc) {
     g_tablePresent1 = (PFN_Present1)table[22];
     own[8] = (void*)&TablePresent;
     own[22] = (void*)&TablePresent1;
+    g_tableResizeBuffers = (PFN_ResizeBuffers)table[13];
+    g_tableResizeBuffers1 = (PFN_ResizeBuffers1)table[39];
+    own[13] = (void*)&TableResizeBuffers;
+    own[39] = (void*)&TableResizeBuffers1;
     *(void***)sc = own;
-    Log("swap chain: its own table (Present and Present1 the fix's, then DXGI's entries %p / %p: RTSS can't put itself first)",
+    Log("swap chain: its own table (Present, Present1 and the resizes the fix's, then DXGI's entries %p / %p: RTSS can't put itself first)",
         (void*)g_tablePresent, (void*)g_tablePresent1);
-}
-
-// Release cached back-buffer RTVs before ResizeBuffers.
-static void LogResize(const char* what, UINT n, UINT w, UINT h, DXGI_FORMAT f, UINT fl, HRESULT hr) {
-    static volatile LONG logged = 0;
-    if (InterlockedIncrement(&logged) <= 32)
-        Log("%s: buffers %u, %ux%u format %u flags 0x%x -> hr 0x%08lx", what, n,
-            w, h, (unsigned)f, fl, (unsigned long)hr);
-}
-static HRESULT STDMETHODCALLTYPE DetourResizeBuffers(IDXGISwapChain* sc, UINT n, UINT w, UINT h, DXGI_FORMAT f, UINT fl) {
-    if (!IsGameSwapChain(sc) || t_inResize) return g_realResizeBuffers(sc, n, w, h, f, fl);
-    ReleaseHud();
-    g_hudInitTried = false;
-    if (g_flipBuffers) {                                // (the flip model's buffer count and tearing flag stay)
-        n = g_flipBuffers;
-        fl = (fl & ~(UINT)DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING) | (g_flipFlags & (UINT)DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING);
-    }
-    t_inResize++;
-    HRESULT hr = g_realResizeBuffers(sc, n, w, h, f, fl);
-    t_inResize--;
-    g_refreshHz = 0;                                    // (a mode or monitor change: read again)
-    LogResize("ResizeBuffers", n, w, h, f, fl, hr);
-    return hr;
-}
-static HRESULT STDMETHODCALLTYPE DetourResizeBuffers1(IDXGISwapChain3* sc3, UINT n, UINT w, UINT h, DXGI_FORMAT f, UINT fl,
-                                                      const UINT* mask, IUnknown* const* queues) {
-    if (!IsGameSwapChain(sc3) || t_inResize) return g_realResizeBuffers1(sc3, n, w, h, f, fl, mask, queues);
-    ReleaseHud();
-    g_hudInitTried = false;
-    if (g_flipBuffers) {                                // (the flip model's buffer count and tearing flag stay)
-        n = g_flipBuffers;
-        fl = (fl & ~(UINT)DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING) | (g_flipFlags & (UINT)DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING);
-    }
-    t_inResize++;
-    HRESULT hr = g_realResizeBuffers1(sc3, n, w, h, f, fl, mask, queues);
-    t_inResize--;
-    g_refreshHz = 0;                                    // (a mode or monitor change: read again)
-    LogResize("ResizeBuffers1", n, w, h, f, fl, hr);
-    return hr;
 }
 
 static volatile LONG g_swapChainHooked = 0;     // only one swap chain for this game: the first made
@@ -2489,12 +2534,15 @@ static void InstallMenuValueSpy() {
 #include "sound_callback.h"       // sound-finished script callbacks on the game's stepped clock
 #include "device_poll.h"         // DirectInput HID scan only on device arrival/removal
 #include "sound_device_fix.h"     // sound output made again only when the default playback device changes
+#include "sound_pitch_fix.h"      // a looping sound back in earshot keeps its pitch
 #include "title_wait.h"           // the start screen's wait loop checks every 1 ms, not every 1/30 s
 #include "button_icons.h"        // a pad Steam had not named when the game asked is asked again (button icons)
 #include "turn_owner.h"          // same-update turning tie-breaker and deferred turning updates
 #include "lookat_probe.h"        // preserve yaw on vertical look-at directions
 #include "havok_threads.h"       // physics on one thread
+#include "island_link_fix.h"      // no freeze when a touch takes a body out in mid-step (fire bowls)
 #include "walk_order.h"          // deterministic address-sorted behavior state walk
+#include "file_queue_fix.h"      // rare start crash: the level loader used a message that was not there yet
 #include "network_pool.h"        // raise MP_NETWORK pool from 4820 to 8192 KiB
 #include "leaderboard_entries.h" // fix leaderboard entry list ownership leak
 #include "drop_shadow_fix.h"     // Crash's round drop shadow kept after a time-trial restart
@@ -2520,7 +2568,9 @@ static void LateInstall(const char* from) {
     if (Exe::xbox) {
         // Xbox build: every piece, in the same order as on Steam; each checks its own Xbox sites (the pairs in
         // xbox_addrs.inc; where the Xbox compiler inlined or reordered code, the piece has its own Xbox guard and patch).
+        FileQueueFix::Patch(from);
         HavokThreads::Patch(from);      // (Xbox: 0x153cfa, mov byte [rbp],1 = the same world setup field +0x50)
+        IslandLinkFix::Install();       // (Xbox: the links at 0x11500f9 and 0x115018c)
         InstallSleepHook();
         ApplySpinnerFix();              // (Xbox: the type-8 case at 0x7ed9c5)
         ApplyFpsListFix();
@@ -2530,6 +2580,7 @@ static void LateInstall(const char* from) {
         SoundCallback::Install();       // (Xbox: the poll's sound system in r14, the start's in r12)
         FallSoundFix::Install();        // (Xbox: the same bug in 0x21b6d0, its dead-instance path at 0x21b955)
         DevicePoll::Install();
+        SoundPitchFix::Install();       // (Xbox: the return inlined in the update, 0xa03889; the pitch call 0xa01406)
         SoundDeviceFix::Install();      // (Xbox: the check 0xe8ecd0, import slots 0x137ead0 / 0x137eaf0)
         TitleWait::Install();           // (Xbox: the loop 0x19c5c0, its load 0x19c729)
         ButtonIcons::Install();         // (Xbox: no Steam: logs, installs nothing)
@@ -2549,7 +2600,9 @@ static void LateInstall(const char* from) {
         InterlockedExchange(&g_lateState, 2);
         return;
     }
+    FileQueueFix::Patch(from);
     HavokThreads::Patch(from);      // (normally done earlier, at MemoryConfiguration.igz)
+    IslandLinkFix::Install();
     InstallSleepHook();
     ApplySpinnerFix();
     ApplyFpsListFix();
@@ -2559,6 +2612,7 @@ static void LateInstall(const char* from) {
     SoundCallback::Install();
     FallSoundFix::Install();
     DevicePoll::Install();
+    SoundPitchFix::Install();
     SoundDeviceFix::Install();
     TitleWait::Install();
     ButtonIcons::Install();

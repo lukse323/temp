@@ -14,7 +14,7 @@ Works with the **Steam** version and the **Xbox app / PC Game Pass** version (v1
 
 ## Install
 
-1. Download `crash-nst-fix-v1.0.7.zip` from the [latest release](../../releases/latest).
+1. Download `crash-nst-fix-v1.0.8.zip` from the [latest release](../../releases/latest).
 2. Open the game's folder:
    - **Steam:** in your library, right-click the game, then *Manage* > *Browse local files*.
    - **Xbox app:** `C:\XboxGames\Crash Bandicoot- N. Sane Trilogy\Content` (or the `XboxGames` folder on the drive
@@ -23,7 +23,7 @@ Works with the **Steam** version and the **Xbox app / PC Game Pass** version (v1
 4. Start the game as usual.
 
 The FPS counter in the top-left corner, in the game's own font, means the fix is running. It cannot be turned off, and
-it turns red while **Uncapped Physics** is in effect. The start screen also shows its version (`V1.0.7`) in the
+it turns red while **Uncapped Physics** is in effect. The start screen also shows its version (`V1.0.8`) in the
 bottom-left corner.
 
 ![The start screen with the version and the FPS counter](images/start-screen.jpg)
@@ -101,6 +101,11 @@ every time. Random events are not touched: the game's random numbers work as in 
 ### Bugs in the original game
 
 - **Future Tense:** no more freeze at the elevators (an online memory budget ran out, even offline).
+- **Fire bowls (Native Fortress, The Great Gate):** no more freeze or crash when Crash is burnt just as he lands on one or stands on it.
+  The flames took his body out of the physics in the middle of a step, which then went on with a number that no longer
+  existed. This happened in the original game at any frame rate.
+- **Rare crash while the game starts:** a few seconds in, about 1 start in 100 to 300. The level loader could look for a
+  message a moment before it was there and went on with an empty one.
 - **Time trials:** the "Enter your initials" screen after a new best online no longer leaks memory, which could crash
   the game after many new bests.
 - **Time trials:** Crash's round shadow no longer disappears after a RESTART.
@@ -113,6 +118,8 @@ every time. Random events are not touched: the game's random numbers work as in 
 - **Start screen:** the short freeze when the start screen appears is half as long (a wait loop checked only every
   1/30 s).
 - **Reverb:** a RESTART, QUIT or Game Over continue during the death animation no longer loses the level's reverb.
+- **Rising sounds:** a looping sound (the electric fences in Un-Bearable, for example) no longer plays higher each time
+  you walk away and come back; it keeps its pitch.
 - **Falling wind:** no longer keeps playing after a fall (for example after spinning into the bats at the start of The
   Lost City).
 - **Tiny Tiger (Crash 2):** the platforms no longer flash white. A new propulsion ring under a platform could be drawn
@@ -155,7 +162,8 @@ untouched.
 version the fix turns itself off completely, with no fixes and no counter, so a counter on screen always means it is
 running properly.
 
-**RTSS, MSI Afterburner, the Steam overlay, OBS?** They all work with it.
+**RTSS, MSI Afterburner, the Steam overlay, OBS?** They all work with it. (Xbox version up to V1.0.7: with RTSS running, the
+game crashed when its window changed size a second time. Fixed in V1.0.8.)
 
 **No counter?** Look in `fix\fix.log`: it says what went wrong.
 
