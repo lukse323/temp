@@ -14,7 +14,7 @@ Works with the **Steam** version and the **Xbox app / PC Game Pass** version (v1
 
 ## Install
 
-1. Download `crash-nst-fix-v1.0.8.zip` from the [latest release](../../releases/latest).
+1. Download `crash-nst-fix-v1.0.9.zip` from the [latest release](../../releases/latest).
 2. Open the game's folder:
    - **Steam:** in your library, right-click the game, then *Manage* > *Browse local files*.
    - **Xbox app:** `C:\XboxGames\Crash Bandicoot- N. Sane Trilogy\Content` (or the `XboxGames` folder on the drive
@@ -23,7 +23,7 @@ Works with the **Steam** version and the **Xbox app / PC Game Pass** version (v1
 4. Start the game as usual.
 
 The FPS counter in the top-left corner, in the game's own font, means the fix is running. It cannot be turned off, and
-it turns red while **Uncapped Physics** is in effect. The start screen also shows its version (`V1.0.8`) in the
+it turns red while **Uncapped Physics** is in effect. The start screen also shows its version (`V1.0.9`) in the
 bottom-left corner.
 
 ![The start screen with the version and the FPS counter](images/start-screen.jpg)
@@ -85,15 +85,13 @@ it makes from your own game files, your settings, and its log (`fix.log`: please
 ### The same on every launch
 
 In the original game some outcomes change from one launch to the next, depending on where things happen to sit in
-memory, on the PC's clock or on thread timing. The fix makes the game take one outcome the original game itself gives,
+memory or on the PC's clock. In these cases the fix makes the game take one outcome the original game itself gives,
 every time. Random events are not touched: the game's random numbers work as in the original game.
 
 - **Bad Analog:** a slide right after a spin no longer ignores the stick for about 0.2 s in some sessions.
 - **Turning:** Crash's turning updates run in the same order every launch.
 - **Move order:** Crash's moves (running, landing, sliding, turning) run in one fixed order every frame. For example, a
   spin against a wall in Eel Deal or Air Crash pushed Crash out by different amounts on different launches.
-- **Physics:** the physics engine runs on one thread in a fixed order, so results no longer depend on thread timing
-  (for example a jump take-off in Dino Might).
 - **Script sounds:** scripts that wait for a sound to end (the Crash 3 hub portals, the Crash 2 Cortex fight, the
   Crash 3 underwater fans) now count the sound on the game's clock instead of the real one, so they go on at the same
   moment every time.
@@ -118,6 +116,10 @@ every time. Random events are not touched: the game's random numbers work as in 
 - **Start screen:** the short freeze when the start screen appears is half as long (a wait loop checked only every
   1/30 s).
 - **Reverb:** a RESTART, QUIT or Game Over continue during the death animation no longer loses the level's reverb.
+- **White screen with Bloom off (graphics preset Low):** the 3D picture no longer turns white, with menus and text still
+  right, until a level is entered or left. The game still added the glow buffer to the picture with Bloom off, although
+  nothing had drawn into it, so it showed whatever the graphics memory held before. That was mostly black, and now it
+  always is.
 - **Rising sounds:** a looping sound (the electric fences in Un-Bearable, for example) no longer plays higher each time
   you walk away and come back; it keeps its pitch.
 - **Falling wind:** no longer keeps playing after a fall (for example after spinning into the bats at the start of The
@@ -162,7 +164,10 @@ untouched.
 version the fix turns itself off completely, with no fixes and no counter, so a counter on screen always means it is
 running properly.
 
-**RTSS, MSI Afterburner, the Steam overlay, OBS?** They all work with it. (Xbox version up to V1.0.7: with RTSS running, the
+**RTSS, MSI Afterburner, the Steam overlay, OBS?** They all work with it. In OBS use *Game Capture*: the FPS counter is in
+the recording without any extra option. *Window Capture* with the method *BitBlt* shows a frozen picture (Windows does not
+pass a modern game window's pictures on to it), and with the method *Windows 10* an old picture can flash in between on
+some PCs, in other games too. (Xbox version up to V1.0.7: with RTSS running, the
 game crashed when its window changed size a second time. Fixed in V1.0.8.)
 
 **No counter?** Look in `fix\fix.log`: it says what went wrong.

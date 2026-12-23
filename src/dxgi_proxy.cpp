@@ -97,7 +97,6 @@ static const char* const kReleaseOn[] = { "simtick60.on", "keyboardfix.on", "sou
                                           "leaderentries.on", // fix leaderboard entry list ownership leak
                                           "walkorder.on",     // deterministic address-sorted behavior state walk
                                           "fadestep.on",      // screen fades on the 60 Hz steps above 60 FPS (vehicle start)
-                                          "havokst.on",       // physics simulation on one thread (deterministic contacts)
                                           "soundcb.on",       // sound-finished script callbacks on the game's stepped clock
                                           "dropshadow.on",    // Crash's round drop shadow kept after a time-trial restart
                                           "tallyjump.on",     // keyboard Jump speeds up the Crash 1 level-end crate drop
@@ -555,7 +554,7 @@ static bool UncappedPhysicsActive(LONG cap = -1) {
 // from the left and top, only while the start screen's levels are loaded (the title, the game choice and its menus:
 // sim_tick.h's FrontEnd() sets g_frontEndNow every frame). Never in a level. The font has the digits, the space and
 // A B D E F M O P S T V . for it (hud_font_load.h). The log has the version at start too.
-#define FIX_VERSION "1.0.8"
+#define FIX_VERSION "1.0.9"
 static const char kVersionLine[] = "V" FIX_VERSION;
 static volatile LONG g_frontEndNow = 0;                 // 1 while the start screen's levels are loaded (sim_tick.h)
 
@@ -1123,8 +1122,8 @@ static bool InstallMenuValueHook() {
 static volatile LONG g_menuPatchStarted = 0;
 
 // ---------------- swap chain and factory hooks via MinHook detours ----------------
-// Rather than wrapping COM objects or patching vtables (which breaks overlay hook chains such as RTSS, Steam,
-// and OBS), this proxy detours DXGI's own method entry points via MinHook v1.3.4 (third_party\minhook) so
+// Rather than wrapping COM objects or patching DXGI's shared vtables (which breaks overlay hook chains such as RTSS,
+// Steam and OBS), this proxy detours DXGI's own method entry points via MinHook v1.3.4 (third_party\minhook) so
 // external hooks chain cleanly. Because the detours intercept all swap chains in the process, the fix's work is filtered
 // to g_gameSc (the first swap chain created), and thread-local reentrancy guards pass nested DXGI calls
 // (e.g., Present -> Present1, CreateSwapChain -> CreateSwapChainForHwnd) straight through.
@@ -1146,6 +1145,7 @@ static PFN_ResizeBuffers1 g_realResizeBuffers1 = nullptr;
 static void* volatile g_gameSc = nullptr;               // the game's swap chain (compared with, never called through)
 static thread_local int t_inPresent = 0;                // (DXGI's inner calls: straight through)
 static thread_local int t_inResize = 0;
+static thread_local bool t_counterDrawn = false;        // (this present's counter is on the picture already: CounterFirst)
 
 static bool IsGameSwapChain(void* sc) { return sc && sc == g_gameSc; }
 
@@ -1768,8 +1768,8 @@ static void LogPresentStats(bool force) {
 #include "caustic_sheet.h"  // interpolated underwater caustic sheet
 #include "sheet_launch.h"
 
-// The present's work, then `real` (the next in the chain): DetourPresent's (MinHook's trampoline) or, on the Xbox
-// build, the game's swap chain's own table entry (OwnPresentTable).
+// The present's work, then `real` (the next in the chain): DetourPresent's (MinHook's trampoline) or the entry of DXGI's
+// table (TablePresent).
 static HRESULT PresentBody(IDXGISwapChain* sc, UINT interval, UINT flags, PFN_Present real) {
     if (!IsGameSwapChain(sc) || t_inPresent) return real(sc, interval, flags);
     UINT raw = interval;
@@ -1783,7 +1783,7 @@ static HRESULT PresentBody(IDXGISwapChain* sc, UINT interval, UINT flags, PFN_Pr
     g_lastInterval = interval;
     g_lastFlags = flags;
     t_inPresent++;
-    DrawHud(sc);
+    if (!t_counterDrawn) DrawHud(sc);
     if (!g_qpcFreq.QuadPart) QueryPerformanceFrequency(&g_qpcFreq);
     LARGE_INTEGER now; QueryPerformanceCounter(&now);
     if (g_prevPresent.QuadPart) {
@@ -1816,7 +1816,7 @@ static HRESULT Present1Body(IDXGISwapChain1* sc1, UINT interval, UINT flags, con
     UINT raw = interval;
     PresentPacing(interval, raw);
     t_inPresent++;
-    DrawHud(sc1);
+    if (!t_counterDrawn) DrawHud(sc1);
     const UINT presentFlags = FlipPresentFlags(interval, flags);
     HRESULT hr = real(sc1, interval, presentFlags, params);
     if (hr == DXGI_ERROR_INVALID_CALL && presentFlags != flags) {   // (exclusive fullscreen the fix did not see)
@@ -1881,52 +1881,75 @@ static HRESULT STDMETHODCALLTYPE DetourResizeBuffers1(IDXGISwapChain3* sc3, UINT
     return Resize1Body(sc3, n, w, h, f, fl, mask, queues, g_realResizeBuffers1);
 }
 
-// ---------------- the game's swap chain's own table (Xbox build) ----------------
-// On the Xbox build, RivaTuner (RTSSHooks64.dll) hooks DXGI's Present after the fix, replaces the fix's detour jump with
-// its own, and its call of the "original" runs DXGI's unhooked code: after the first frame the game's presents no
-// longer reach the fix (no counter, no cap), and RTSS re-hooks if the fix puts its detour back in front. (On Steam RTSS
-// hooks first and the fix's detour goes on top.) It does the same to ResizeBuffers, during the first one: the second
-// change of the window's size or the resolution went past the fix, failed on the counter's views and crashed the game
-// (exe+0xb76b58, the game's present without its view). So on the Xbox build the game's swap chain gets a table of its
-// own: a copy of DXGI's with Present, Present1, ResizeBuffers and ResizeBuffers1 replaced by the fix's, which then call
-// the original table's entries (with whatever hooks DXGI's code has, RTSS's included). Only this object's table pointer
-// changes; DXGI's code and table are only read. The MinHook detours stay (t_inPresent and t_inResize keep the work to
-// once per call).
-static PFN_Present g_tablePresent = nullptr;
-static PFN_Present1 g_tablePresent1 = nullptr;
+// ---------------- the game's swap chain's own table ----------------
+// The game's swap chain gets a function table of its own: a copy of DXGI's with a few entries replaced by the fix's, which
+// then call the entries of DXGI's table (with whatever hooks DXGI's code or table has). Only this object's table pointer
+// changes; DXGI's code and table are only read. So these come before every overlay and recorder, however late they hook
+// DXGI. The MinHook detours stay (t_inPresent and t_inResize keep the work to once per call).
+// Steam: only the counter is drawn here (Present, Present1). OBS's Game Capture puts its hook in front of the fix's detour
+// and copied the picture before the counter was drawn: it was missing in the video unless "Capture third-party overlays"
+// was on. Everything else of a present stays in the detour, where RTSS's limiter and the frame pacing have their order.
+// Xbox: the whole present and the resizes. There RivaTuner (RTSSHooks64.dll) hooks DXGI's Present after the fix, replaces
+// the fix's detour jump with its own, and its call of the "original" runs DXGI's unhooked code: after the first frame the
+// game's presents no longer reached the fix (no counter, no cap), and RTSS re-hooks if the fix puts its detour back in
+// front. It does the same to ResizeBuffers, during the first one: the second change of the window's size or the resolution
+// went past the fix, failed on the counter's views and crashed the game (exe+0xb76b58, the game's present without its view).
+static void** g_dxgiTable = nullptr;                            // (its entries are read at each call: an overlay may change them)
+static void CounterFirst(IDXGISwapChain* sc) {
+    if (!IsGameSwapChain(sc) || t_inPresent) return;
+    t_inPresent++;                                              // (as in the detour: DXGI's inner calls go straight through)
+    DrawHud(sc);
+    t_inPresent--;
+    t_counterDrawn = true;
+}
 static HRESULT STDMETHODCALLTYPE TablePresent(IDXGISwapChain* sc, UINT interval, UINT flags) {
-    return PresentBody(sc, interval, flags, g_tablePresent);
+    const PFN_Present next = (PFN_Present)g_dxgiTable[8];
+    if (Exe::xbox) return PresentBody(sc, interval, flags, next);
+    CounterFirst(sc);
+    const HRESULT hr = next(sc, interval, flags);
+    t_counterDrawn = false;
+    return hr;
 }
 static HRESULT STDMETHODCALLTYPE TablePresent1(IDXGISwapChain1* sc1, UINT interval, UINT flags, const DXGI_PRESENT_PARAMETERS* params) {
-    return Present1Body(sc1, interval, flags, params, g_tablePresent1);
+    const PFN_Present1 next = (PFN_Present1)g_dxgiTable[22];
+    if (Exe::xbox) return Present1Body(sc1, interval, flags, params, next);
+    CounterFirst(sc1);
+    const HRESULT hr = next(sc1, interval, flags, params);
+    t_counterDrawn = false;
+    return hr;
 }
-static PFN_ResizeBuffers g_tableResizeBuffers = nullptr;
-static PFN_ResizeBuffers1 g_tableResizeBuffers1 = nullptr;
 static HRESULT STDMETHODCALLTYPE TableResizeBuffers(IDXGISwapChain* sc, UINT n, UINT w, UINT h, DXGI_FORMAT f, UINT fl) {
-    return ResizeBody(sc, n, w, h, f, fl, g_tableResizeBuffers);
+    return ResizeBody(sc, n, w, h, f, fl, (PFN_ResizeBuffers)g_dxgiTable[13]);
 }
 static HRESULT STDMETHODCALLTYPE TableResizeBuffers1(IDXGISwapChain3* sc3, UINT n, UINT w, UINT h, DXGI_FORMAT f, UINT fl,
                                                      const UINT* mask, IUnknown* const* queues) {
-    return Resize1Body(sc3, n, w, h, f, fl, mask, queues, g_tableResizeBuffers1);
+    return Resize1Body(sc3, n, w, h, f, fl, mask, queues, (PFN_ResizeBuffers1)g_dxgiTable[39]);
 }
-static void OwnPresentTable(IDXGISwapChain* sc) {
-    static void* own[41];                                       // (IDXGISwapChain4's 41 entries: no more to read)
-    void** table = *(void***)sc;
-    memcpy(own, table, sizeof(own));
-    g_tablePresent = (PFN_Present)table[8];
-    g_tablePresent1 = (PFN_Present1)table[22];
+static bool Has(IUnknown* o, REFIID id) {
+    IUnknown* p = nullptr;
+    if (FAILED(o->QueryInterface(id, (void**)&p)) || !p) return false;
+    p->Release();
+    return true;
+}
+static void OwnTable(IDXGISwapChain* sc) {
+    static void* own[41];
+    // (as many entries as the object's newest interface has)
+    const int count = Has(sc, __uuidof(IDXGISwapChain4)) ? 41 : Has(sc, __uuidof(IDXGISwapChain3)) ? 40 :
+                      Has(sc, __uuidof(IDXGISwapChain2)) ? 36 : Has(sc, __uuidof(IDXGISwapChain1)) ? 29 : 18;
+    g_dxgiTable = *(void***)sc;
+    memcpy(own, g_dxgiTable, count * sizeof(void*));
     own[8] = (void*)&TablePresent;
-    own[22] = (void*)&TablePresent1;
-    g_tableResizeBuffers = (PFN_ResizeBuffers)table[13];
-    g_tableResizeBuffers1 = (PFN_ResizeBuffers1)table[39];
-    own[13] = (void*)&TableResizeBuffers;
-    own[39] = (void*)&TableResizeBuffers1;
+    if (count > 22) own[22] = (void*)&TablePresent1;
+    if (Exe::xbox) own[13] = (void*)&TableResizeBuffers;
+    if (Exe::xbox && count > 39) own[39] = (void*)&TableResizeBuffers1;
     *(void***)sc = own;
-    Log("swap chain: its own table (Present, Present1 and the resizes the fix's, then DXGI's entries %p / %p: RTSS can't put itself first)",
-        (void*)g_tablePresent, (void*)g_tablePresent1);
+    Log("swap chain: its own table of %d entries (%s first, then DXGI and every overlay)", count,
+        Exe::xbox ? "Present and the resizes: the fix" : "the counter");
 }
 
 static volatile LONG g_swapChainHooked = 0;     // only one swap chain for this game: the first made
+
+#include "unwritten_buffer_fix.h"  // no white picture with Bloom off: buffers nothing draws into start black
 
 // From the factory's CreateSwapChain* detours: the game's swap chain (the first made) becomes g_gameSc and DXGI's
 // swap chain functions get their detours (found in its table, which is only read); any later one is left alone.
@@ -1943,6 +1966,7 @@ static void HookSwapchain(IUnknown* made) {
         sc->Release();
         return;
     }
+    UnwrittenBufferFix::OnDevice(sc);
     g_gameSc = sc;                               // (before the detours go on: the game's first present is seen)
     void** table = *(void***)sc;
     bool present = DetourOn(table[8], (void*)&DetourPresent, (void**)&g_realPresent, "IDXGISwapChain::Present");
@@ -1955,14 +1979,14 @@ static void HookSwapchain(IUnknown* made) {
         DetourOn((*(void***)sc1)[22], (void*)&DetourPresent1, (void**)&g_realPresent1, "IDXGISwapChain1::Present1");
         sc1->Release();
     }
-    if (Exe::xbox) OwnPresentTable(sc);
     IDXGISwapChain3* sc3 = nullptr;
     if (SUCCEEDED(sc->QueryInterface(__uuidof(IDXGISwapChain3), (void**)&sc3)) && sc3) {
         DetourOn((*(void***)sc3)[39], (void*)&DetourResizeBuffers1, (void**)&g_realResizeBuffers1, "IDXGISwapChain3::ResizeBuffers1");
         sc3->Release();
     }
-    if (present) Log("Swapchain hooked (detours on DXGI's own code; the swap chain and its table untouched)");
+    if (present) Log("Swapchain hooked (detours on DXGI's own code)");
     else Log("Swapchain NOT hooked: no detour on Present, the fix's present work is off");
+    OwnTable(sc);                                // (last: the detours above were found in DXGI's own table)
     BOOL fullscreen = FALSE;
     Log("swap chain: %ux%u format %u, %u buffers, effect %u, windowed %d, usage 0x%x, flags 0x%x, refresh %u/%u, "
         "window %p", sd.BufferDesc.Width, sd.BufferDesc.Height, sd.BufferDesc.Format, sd.BufferCount, sd.SwapEffect,
@@ -2539,7 +2563,6 @@ static void InstallMenuValueSpy() {
 #include "button_icons.h"        // a pad Steam had not named when the game asked is asked again (button icons)
 #include "turn_owner.h"          // same-update turning tie-breaker and deferred turning updates
 #include "lookat_probe.h"        // preserve yaw on vertical look-at directions
-#include "havok_threads.h"       // physics on one thread
 #include "island_link_fix.h"      // no freeze when a touch takes a body out in mid-step (fire bowls)
 #include "walk_order.h"          // deterministic address-sorted behavior state walk
 #include "file_queue_fix.h"      // rare start crash: the level loader used a message that was not there yet
@@ -2569,8 +2592,8 @@ static void LateInstall(const char* from) {
         // Xbox build: every piece, in the same order as on Steam; each checks its own Xbox sites (the pairs in
         // xbox_addrs.inc; where the Xbox compiler inlined or reordered code, the piece has its own Xbox guard and patch).
         FileQueueFix::Patch(from);
-        HavokThreads::Patch(from);      // (Xbox: 0x153cfa, mov byte [rbp],1 = the same world setup field +0x50)
         IslandLinkFix::Install();       // (Xbox: the links at 0x11500f9 and 0x115018c)
+        UnwrittenBufferFix::Install();  // (Xbox: the buffers' maker 0xabe8a0)
         InstallSleepHook();
         ApplySpinnerFix();              // (Xbox: the type-8 case at 0x7ed9c5)
         ApplyFpsListFix();
@@ -2601,8 +2624,8 @@ static void LateInstall(const char* from) {
         return;
     }
     FileQueueFix::Patch(from);
-    HavokThreads::Patch(from);      // (normally done earlier, at MemoryConfiguration.igz)
     IslandLinkFix::Install();
+    UnwrittenBufferFix::Install();
     InstallSleepHook();
     ApplySpinnerFix();
     ApplyFpsListFix();

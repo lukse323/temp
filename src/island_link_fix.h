@@ -10,8 +10,8 @@
 // then reads and writes whatever memory follows it: an endless loop or an access violation.
 // Fix: a contact whose number is past the end of the list belongs to a body that has left; it is not joined to anything.
 // Every number inside the list goes through as before, so nothing else changes.
-// The two calls that join the collected contacts: 1136d59 (one thread, the way this fix runs the physics) and 1136dec
-// (the game's several threads); rcx = the table (+8 = its entries), edx / r8d = the two numbers.
+// The two calls that join the collected contacts: 1136d59 (physics on one thread) and 1136dec (on several, as the game
+// runs it); rcx = the table (+8 = its entries), edx / r8d = the two numbers.
 namespace IslandLinkFix {
 
 typedef void(__fastcall* LinkFn)(BYTE* table, INT32 a, INT32 b);

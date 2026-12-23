@@ -37,7 +37,6 @@ static void Note(HANDLE h, const char* how) {
     handles[slot & 7] = h;
     if (InterlockedIncrement(&opened) <= 8) Log("network pool: MemoryConfiguration.igz opened (%s, handle %p)", how, h);
     FileQueueFix::Patch("MemoryConfiguration.igz opened");   // (before the level loader runs)
-    HavokThreads::Patch("MemoryConfiguration.igz opened");   // (before the first map load)
 }
 
 static bool Watched(HANDLE h) {
